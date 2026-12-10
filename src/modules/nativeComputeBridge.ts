@@ -14,7 +14,7 @@
  */
 
 import type { WaveformChannel } from '../types/models';
-import { isTauriDesktop } from './desktopBridge';
+import { invokeTauri, isTauriDesktop, normalizeTauriBinaryResponse } from './desktopBridge';
 import {
   classifyThermalLayer,
   deconvolveThermalImpedance,
@@ -153,20 +153,14 @@ async function invokeWaveIpc1<TResp>(
   meta: unknown,
   sections: BinarySection[] = []
 ): Promise<{ meta: TResp; payload: Uint8Array }> {
-  if (!isTauriDesktop() || !window.__TAURI_INTERNALS__) {
+  if (!isTauriDesktop()) {
     throw new Error('Not running in Tauri desktop runtime.');
   }
   const frame = encodeWaveIpc1(meta, sections);
   // Tauri v2 automatically treats Uint8Array/ArrayBuffer argument as InvokeBody::Raw
-  const raw = await window.__TAURI_INTERNALS__.invoke<ArrayBuffer | Uint8Array>(
-    cmd,
-    frame as unknown as Record<string, unknown>
-  );
-  const buf =
-    raw instanceof ArrayBuffer
-      ? raw
-      : raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
-  return decodeWaveIpc1<TResp>(buf as ArrayBuffer);
+  const raw = await invokeTauri<unknown>(cmd, frame);
+  const owned = normalizeTauriBinaryResponse(raw);
+  return decodeWaveIpc1<TResp>(owned.buffer as ArrayBuffer);
 }
 
 // ==================== 1. Native Rust Parallel Deskew & Batch Switching Windows ====================

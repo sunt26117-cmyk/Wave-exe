@@ -21,12 +21,19 @@ import {
 } from './computeWorkerPool';
 
 interface TauriInternals {
-  invoke: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+  invoke: <T = unknown>(cmd: string, args?: Record<string, unknown> | Uint8Array | ArrayBuffer) => Promise<T>;
+}
+
+interface TauriGlobalApi {
+  core?: {
+    invoke?: <T = unknown>(cmd: string, args?: Record<string, unknown> | Uint8Array | ArrayBuffer) => Promise<T>;
+  };
 }
 
 declare global {
   interface Window {
     __TAURI_INTERNALS__?: TauriInternals;
+    __TAURI__?: TauriGlobalApi;
   }
 }
 
@@ -56,18 +63,60 @@ export interface NativePickedFileInfo {
 
 const PACKET_MAGIC = 'WAVEBIN1';
 
+function getTauriInvoker(): TauriInternals['invoke'] | null {
+  if (typeof window === 'undefined') return null;
+  if (typeof window.__TAURI_INTERNALS__?.invoke === 'function') {
+    return window.__TAURI_INTERNALS__.invoke.bind(window.__TAURI_INTERNALS__);
+  }
+  if (typeof window.__TAURI__?.core?.invoke === 'function') {
+    return window.__TAURI__.core.invoke.bind(window.__TAURI__.core);
+  }
+  return null;
+}
+
 /**
  * Returns true when running inside the Tauri v2 Windows/desktop native shell.
  */
 export function isTauriDesktop(): boolean {
-  return typeof window !== 'undefined' && Boolean(window.__TAURI_INTERNALS__?.invoke);
+  return getTauriInvoker() !== null;
 }
 
-async function invokeTauri<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
-  if (!isTauriDesktop() || !window.__TAURI_INTERNALS__) {
+/**
+ * Normalizes binary payloads returned by Tauri v2 IPC (`ArrayBuffer`, `Uint8Array`,
+ * other `ArrayBufferView`, or JSON-serialized `number[]`) into an owned `Uint8Array`.
+ */
+export function normalizeTauriBinaryResponse(rawResp: unknown): Uint8Array {
+  if (rawResp instanceof ArrayBuffer) {
+    const owned = new Uint8Array(rawResp.byteLength);
+    owned.set(new Uint8Array(rawResp));
+    return owned;
+  }
+  if (rawResp instanceof Uint8Array) {
+    const owned = new Uint8Array(rawResp.byteLength);
+    owned.set(rawResp);
+    return owned;
+  }
+  if (ArrayBuffer.isView(rawResp)) {
+    const view = new Uint8Array(rawResp.buffer, rawResp.byteOffset, rawResp.byteLength);
+    const owned = new Uint8Array(view.byteLength);
+    owned.set(view);
+    return owned;
+  }
+  if (Array.isArray(rawResp)) {
+    return Uint8Array.from(rawResp as number[]);
+  }
+  throw new Error('原生接口返回了非二进制数据类型。');
+}
+
+export async function invokeTauri<T>(
+  cmd: string,
+  args?: Record<string, unknown> | Uint8Array | ArrayBuffer
+): Promise<T> {
+  const invoke = getTauriInvoker();
+  if (!invoke) {
     throw new Error('Not running inside Tauri desktop runtime.');
   }
-  return window.__TAURI_INTERNALS__.invoke<T>(cmd, args);
+  return invoke<T>(cmd, args === undefined ? {} : args);
 }
 
 /**
@@ -223,7 +272,7 @@ export function decodeNativeWaveformPacket(
  * Opens the native OS multi-file picker when running in Tauri desktop mode.
  */
 export async function pickLocalWaveformFilesNative(): Promise<NativePickedFileInfo[]> {
-  return invokeTauri<NativePickedFileInfo[]>('pick_waveform_files');
+  return invokeTauri<NativePickedFileInfo[]>('pick_waveform_files', {});
 }
 
 /**
@@ -234,15 +283,12 @@ export async function parseLtspiceRawFromDiskNative(
   colors: string[],
   maxChannels?: number
 ): Promise<LtspiceParseResult> {
-  const rawResp = await invokeTauri<ArrayBuffer | Uint8Array>('parse_ltspice_raw_native', {
+  const rawResp = await invokeTauri<unknown>('parse_ltspice_raw_native', {
     filePath,
     maxChannels: maxChannels ?? null,
   });
-  const buf =
-    rawResp instanceof ArrayBuffer
-      ? rawResp
-      : rawResp.buffer.slice(rawResp.byteOffset, rawResp.byteOffset + rawResp.byteLength);
-  return decodeNativeWaveformPacket(buf as ArrayBuffer, colors);
+  const owned = normalizeTauriBinaryResponse(rawResp);
+  return decodeNativeWaveformPacket(owned.buffer as ArrayBuffer, colors);
 }
 
 /**
@@ -250,16 +296,11 @@ export async function parseLtspiceRawFromDiskNative(
  * so existing Excel / WFM / CSV preview modal / .graphx pipelines work seamlessly.
  */
 export async function readLocalFileAsBrowserFile(info: NativePickedFileInfo): Promise<File> {
-  const rawResp = await invokeTauri<ArrayBuffer | Uint8Array>('read_local_file_bytes', {
+  const rawResp = await invokeTauri<unknown>('read_local_file_bytes', {
     filePath: info.path,
   });
-  const bytes =
-    rawResp instanceof Uint8Array
-      ? rawResp
-      : new Uint8Array(rawResp);
-  const owned = new Uint8Array(bytes.byteLength);
-  owned.set(bytes);
-  return new File([owned], info.fileName);
+  const owned = normalizeTauriBinaryResponse(rawResp);
+  return new File([owned.buffer as ArrayBuffer], info.fileName);
 }
 
 /**

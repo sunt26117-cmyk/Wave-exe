@@ -24,47 +24,61 @@ fn extract_raw_body(request: &Request<'_>) -> Result<Vec<u8>, String> {
     }
 }
 
-/// Opens the native OS multi-file picker without blocking the WebView UI thread.
+/// Opens the native OS multi-file picker anchored to the main window without blocking the WebView UI thread.
 #[tauri::command]
-async fn pick_waveform_files(app: tauri::AppHandle) -> Result<Vec<NativePickedFileInfo>, String> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    app.dialog()
-        .file()
-        .set_title("打开波形 / 仿真文件 — WAVE-Test Pro")
-        .add_filter(
-            "波形与仿真文件",
-            &["raw", "csv", "txt", "tsv", "wfm", "xlsx", "xls", "graphx", "log"],
-        )
-        .pick_files(move |picked| {
-            let _ = tx.send(picked);
-        });
-
-    let picked_opt = tauri::async_runtime::spawn_blocking(move || rx.recv().ok().flatten())
-        .await
-        .map_err(|e| format!("文件选择对话框异常: {}", e))?;
+async fn pick_waveform_files(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<Vec<NativePickedFileInfo>, String> {
+    let picked_opt = tauri::async_runtime::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .set_parent(&window)
+            .set_title("打开波形 / 仿真文件 — WAVE-Test Pro")
+            .add_filter(
+                "波形与仿真文件",
+                &[
+                    "raw", "csv", "txt", "tsv", "wfm", "xlsx", "xls", "xlsm", "xlsb", "graphx",
+                    "log", "dat", "prn",
+                ],
+            )
+            .add_filter("所有文件", &["*"])
+            .blocking_pick_files()
+    })
+    .await
+    .map_err(|e| format!("文件选择对话框异常: {}", e))?;
 
     let mut result = Vec::new();
     if let Some(files) = picked_opt {
         for fp in files {
-            if let Ok(path_buf) = fp.into_path() {
-                let file_name = path_buf
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("unknown")
-                    .to_string();
-                let ext = path_buf
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .map(|s| s.to_ascii_lowercase())
-                    .unwrap_or_default();
-                let size_bytes = std::fs::metadata(&path_buf).map(|m| m.len()).unwrap_or(0);
-                result.push(NativePickedFileInfo {
-                    path: path_buf.to_string_lossy().into_owned(),
-                    file_name,
-                    ext,
-                    size_bytes,
-                });
-            }
+            let fallback_str = fp.to_string();
+            let path_buf = match fp.into_path() {
+                Ok(p) => p,
+                Err(_) => {
+                    let cleaned = fallback_str
+                        .strip_prefix("file:///")
+                        .or_else(|| fallback_str.strip_prefix("file://"))
+                        .unwrap_or(&fallback_str);
+                    std::path::PathBuf::from(cleaned)
+                }
+            };
+            let file_name = path_buf
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("unknown")
+                .to_string();
+            let ext = path_buf
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            let size_bytes = std::fs::metadata(&path_buf).map(|m| m.len()).unwrap_or(0);
+            result.push(NativePickedFileInfo {
+                path: path_buf.to_string_lossy().into_owned(),
+                file_name,
+                ext,
+                size_bytes,
+            });
         }
     }
     Ok(result)

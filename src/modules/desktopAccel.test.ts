@@ -7,7 +7,10 @@ import { parseCssColorToRgba } from '../engine/webglTraceRenderer';
 import {
   decodeNativeWaveformPacket,
   isTauriDesktop,
+  normalizeTauriBinaryResponse,
   parseLtspiceRawAccelerated,
+  pickLocalWaveformFilesNative,
+  readLocalFileAsBrowserFile,
   type NativePacketHeaderMeta,
 } from './desktopBridge';
 import { parseLtspiceRawBuffer } from '../parsers/ltspiceParser';
@@ -527,3 +530,68 @@ test('Mocked Tauri Desktop WAVEIPC1 bridge dispatches binary frames to Rust engi
     }
   }
 });
+
+test('normalizeTauriBinaryResponse & desktop file picker handle all Tauri v2 IPC payload shapes and global fallback', async () => {
+  const sample = new TextEncoder().encode('time,Vds\n0,0\n1e-6,48\n');
+  const padded = new Uint8Array(sample.byteLength + 4);
+  padded.set(sample, 2);
+  const subView = padded.subarray(2, 2 + sample.byteLength);
+
+  assert.deepEqual(Array.from(normalizeTauriBinaryResponse(toArrayBuffer(sample))), Array.from(sample));
+  assert.deepEqual(Array.from(normalizeTauriBinaryResponse(subView)), Array.from(sample));
+  assert.deepEqual(
+    Array.from(normalizeTauriBinaryResponse(new Int8Array(subView.buffer, subView.byteOffset, subView.byteLength))),
+    Array.from(sample)
+  );
+  assert.deepEqual(Array.from(normalizeTauriBinaryResponse(Array.from(sample))), Array.from(sample));
+  assert.throws(() => normalizeTauriBinaryResponse({ bad: true }), /非二进制/);
+
+  const origWindow = (globalThis as Record<string, unknown>).window;
+  const calls: Array<{ cmd: string; args: unknown }> = [];
+  (globalThis as Record<string, unknown>).window = {
+    __TAURI__: {
+      core: {
+        invoke: async (cmd: string, args?: unknown) => {
+          calls.push({ cmd, args });
+          if (cmd === 'pick_waveform_files') {
+            return [{ path: 'C:\\测试目录\\demo.csv', fileName: 'demo.csv', ext: 'csv', sizeBytes: sample.byteLength }];
+          }
+          if (cmd === 'read_local_file_bytes') {
+            return Array.from(sample); // verify number[] IPC serialization is decoded cleanly
+          }
+          throw new Error(`Unexpected command: ${cmd}`);
+        },
+      },
+    },
+  };
+
+  try {
+    assert.equal(isTauriDesktop(), true);
+    const picked = await pickLocalWaveformFilesNative();
+    assert.equal(picked.length, 1);
+    assert.deepEqual(calls[0], { cmd: 'pick_waveform_files', args: {} });
+
+    const browserFile = await readLocalFileAsBrowserFile(picked[0]);
+    assert.equal(browserFile.name, 'demo.csv');
+    assert.equal(await browserFile.text(), 'time,Vds\n0,0\n1e-6,48\n');
+  } finally {
+    if (origWindow === undefined) {
+      delete (globalThis as Record<string, unknown>).window;
+    } else {
+      (globalThis as Record<string, unknown>).window = origWindow;
+    }
+  }
+
+  // Verify Tauri desktop config enables drag-and-drop in WebView2 and dialog capability
+  const tauriConf = JSON.parse(
+    fs.readFileSync(path.resolve(import.meta.dirname, '..', '..', 'src-tauri', 'tauri.conf.json'), 'utf8')
+  );
+  assert.equal(tauriConf.app.withGlobalTauri, true);
+  assert.equal(tauriConf.app.windows[0].dragDropEnabled, false);
+
+  const capConf = JSON.parse(
+    fs.readFileSync(path.resolve(import.meta.dirname, '..', '..', 'src-tauri', 'capabilities', 'default.json'), 'utf8')
+  );
+  assert.ok(capConf.permissions.includes('dialog:default'));
+});
+

@@ -528,9 +528,12 @@ window.addEventListener('DOMContentLoaded', () => {
 function bindToolbarActions() {
   // Load File button + empty state quick open + LTspice Live Watch
   const fileInput = document.getElementById('fileInput') as HTMLInputElement;
-  const triggerOpen = () => {
+  const triggerOpen = async () => {
     if (isTauriDesktop()) {
-      void app.openFilesWithNativeDesktopBridge();
+      const handled = await app.openFilesWithNativeDesktopBridge();
+      if (!handled) {
+        fileInput?.click();
+      }
     } else {
       fileInput?.click();
     }

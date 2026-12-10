@@ -10,7 +10,8 @@ pub const PACKET_MAGIC: &[u8; 8] = b"WAVEBIN1";
 const MAX_LOCAL_READ_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB safety limit
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
-    "raw", "csv", "txt", "tsv", "wfm", "xlsx", "xls", "graphx", "log",
+    "raw", "csv", "txt", "tsv", "wfm", "xlsx", "xls", "xlsm", "xlsb", "graphx", "log", "dat",
+    "prn", "asc", "plt", "json",
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -50,10 +51,11 @@ pub fn validate_readable_waveform_path(file_path: &str) -> Result<PathBuf, Strin
         return Err("文件路径为空。".to_string());
     }
     let path = Path::new(trimmed);
-    let canonical = std::fs::canonicalize(path)
+    // On Windows OneDrive / mapped network / subst drives, canonicalize() can fail
+    // even though direct metadata() and File::open() succeed.
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let meta = std::fs::metadata(&resolved)
         .map_err(|e| format!("无法访问文件 {}: {}", trimmed, e))?;
-    let meta = std::fs::metadata(&canonical)
-        .map_err(|e| format!("读取文件元数据失败: {}", e))?;
     if !meta.is_file() {
         return Err("所选路径不是普通文件。".to_string());
     }
@@ -63,7 +65,7 @@ pub fn validate_readable_waveform_path(file_path: &str) -> Result<PathBuf, Strin
             meta.len() as f64 / (1024.0 * 1024.0)
         ));
     }
-    let ext = canonical
+    let ext = resolved
         .extension()
         .and_then(|s| s.to_str())
         .map(|s| s.to_ascii_lowercase())
@@ -71,7 +73,7 @@ pub fn validate_readable_waveform_path(file_path: &str) -> Result<PathBuf, Strin
     if !ALLOWED_EXTENSIONS.contains(&ext.as_str()) {
         return Err(format!("不支持的文件扩展名: .{}", ext));
     }
-    Ok(canonical)
+    Ok(resolved)
 }
 
 fn infer_spice_unit(name: &str, var_type: &str) -> String {

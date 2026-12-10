@@ -4931,15 +4931,30 @@ export class OscilloscopeApp {
   // --- Native Tauri v2 Desktop File Picker + Rust Multi-Core Fast Loader ---
   public async openFilesWithNativeDesktopBridge(): Promise<boolean> {
     if (!isTauriDesktop()) return false;
+    let picked: Awaited<ReturnType<typeof pickLocalWaveformFilesNative>>;
     try {
-      const picked = await pickLocalWaveformFilesNative();
-      if (!picked || picked.length === 0) return true;
+      picked = await pickLocalWaveformFilesNative();
+    } catch (err: any) {
+      this.showToast(`原生文件对话框调用失败，已自动切换兼容模式：${err?.message || err}`, 'warn');
+      return false;
+    }
+    if (!picked || picked.length === 0) return true;
 
+    try {
       const colors = this.getRawColors();
       const logFilesByStem = new Map<string, string>();
       const rawPicks = picked.filter((p) => p.ext === 'raw');
       const logPicks = picked.filter((p) => p.ext === 'log');
       const otherPicks = picked.filter((p) => p.ext !== 'raw' && p.ext !== 'log');
+
+      if (rawPicks.length === 0 && otherPicks.length === 0 && logPicks.length > 0) {
+        this.showToast('仅选择了 .log 仿真日志，请同时选择对应的 .raw 波形文件一起打开。', 'warn');
+        return true;
+      }
+
+      if (picked.length > 1 || picked.some((p) => p.sizeBytes >= 5 * 1024 * 1024)) {
+        this.showToast(`正在读取 ${picked.length} 个本地文件...`, 'info');
+      }
 
       for (const lp of logPicks) {
         try {
@@ -4952,6 +4967,7 @@ export class OscilloscopeApp {
       }
 
       const fallbackBrowserFiles: File[] = [];
+      let loadedAny = false;
 
       for (const rp of rawPicks) {
         const t0 = performance.now();
@@ -4962,7 +4978,9 @@ export class OscilloscopeApp {
           if (companionLog) {
             applyLtspiceLogStepParams(parsed, companionLog);
           }
-          if (parsed.drawOrder.length === 0) continue;
+          if (parsed.drawOrder.length === 0) {
+            throw new Error('原生解析未返回有效波形通道，回退至标准解析器。');
+          }
           this.markRawChannelsAndFit(parsed.channels);
           const totalPoints = Object.values(parsed.channels)[0]?.v.length || 1000;
           const tabId = `tab_${Date.now()}_${Math.random()}`;
@@ -4995,24 +5013,39 @@ export class OscilloscopeApp {
             activeChannelId: parsed.drawOrder[0],
             activeTool: 'pan',
           });
+          loadedAny = true;
           const elapsedMs = Math.max(1, Math.round(performance.now() - t0));
           this.showToast(
             `Rust 多核加速载入 ${rp.fileName}（${parsed.drawOrder.length} 通道，${elapsedMs} ms）`,
             'info'
           );
-        } catch {
-          // ASCII or Complex .raw falls back cleanly to the full TypeScript capture modal flow
-          const bf = await readLocalFileAsBrowserFile(rp);
-          fallbackBrowserFiles.push(bf);
+        } catch (rawErr: any) {
+          // ASCII / Complex / special .raw falls back cleanly to the full TypeScript capture modal flow
+          try {
+            const bf = await readLocalFileAsBrowserFile(rp);
+            fallbackBrowserFiles.push(bf);
+          } catch (readErr: any) {
+            this.showToast(
+              `读取 ${rp.fileName} 失败：${readErr?.message || rawErr?.message || readErr}`,
+              'error'
+            );
+          }
         }
       }
 
       for (const op of otherPicks) {
-        const bf = await readLocalFileAsBrowserFile(op);
-        fallbackBrowserFiles.push(bf);
+        try {
+          const bf = await readLocalFileAsBrowserFile(op);
+          fallbackBrowserFiles.push(bf);
+        } catch (readErr: any) {
+          this.showToast(`读取 ${op.fileName} 失败：${readErr?.message || readErr}`, 'error');
+        }
       }
+
       if (fallbackBrowserFiles.length > 0) {
         this.handleFiles(fallbackBrowserFiles);
+      } else if (!loadedAny) {
+        this.showToast('未能从所选文件中读取到可导入的数据。', 'warn');
       }
       return true;
     } catch (err: any) {
