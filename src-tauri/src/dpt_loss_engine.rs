@@ -408,20 +408,29 @@ fn compute_edge_slew_rates(
     is_turn_off: bool,
 ) -> (f64, f64, f64) {
     let n = time.len().min(vds.len()).min(ids.len());
-    if n < 2 || t_end <= t_start {
+    if n < 2 || !t_start.is_finite() || !t_end.is_finite() || t_end <= t_start {
         return (0.0, 0.0, 0.0);
     }
-    let i0 = find_idx_at_or_after(time, t_start, 0, n - 1);
-    let i1 = find_idx_at_or_before(time, t_end, i0, n - 1);
-    if i1 <= i0 {
-        return (vds[i0] as f64, 0.0, 0.0);
+    let time = &time[..n];
+    let start = t_start.max(time[0]);
+    let end = t_end.min(time[n - 1]);
+    if end < start {
+        return (0.0, 0.0, 0.0);
     }
 
+    // A continuous window includes its interpolated endpoints, as well as any samples inside it.
+    let first_inside = find_idx_at_or_after(time, start, 0, n - 1);
+    let last_inside = find_idx_at_or_before(time, end, 0, n - 1);
     let mut vds_peak = f64::NEG_INFINITY;
-    for idx in i0..=i1 {
-        let v = vds[idx] as f64;
-        if v.is_finite() && v > vds_peak {
-            vds_peak = v;
+    for value in [sample_linear_f32(time, vds, start), sample_linear_f32(time, vds, end)] {
+        if value.is_finite() {
+            vds_peak = vds_peak.max(value);
+        }
+    }
+    for idx in first_inside..=last_inside {
+        let value = vds[idx] as f64;
+        if value.is_finite() {
+            vds_peak = vds_peak.max(value);
         }
     }
     if !vds_peak.is_finite() {
@@ -433,8 +442,10 @@ fn compute_edge_slew_rates(
     let i10 = 0.10 * i_load;
     let i90 = 0.90 * i_load;
 
+    let first_segment_end = first_inside.max(1);
+    let last_segment_end = find_idx_at_or_after(time, end, 0, n - 1);
     let find_cross = |arr: &[f32], thresh: f64, rising: bool| -> Option<f64> {
-        for k in (i0 + 1)..=i1 {
+        for k in first_segment_end..=last_segment_end {
             let a = arr[k - 1] as f64;
             let b = arr[k] as f64;
             if !a.is_finite() || !b.is_finite() {
@@ -447,7 +458,10 @@ fn compute_edge_slew_rates(
             };
             if hit {
                 let frac = ((thresh - a) / (b - a)).clamp(0.0, 1.0);
-                return Some(time[k - 1] + frac * (time[k] - time[k - 1]));
+                let crossing = time[k - 1] + frac * (time[k] - time[k - 1]);
+                if crossing >= start && crossing <= end {
+                    return Some(crossing);
+                }
             }
         }
         None
@@ -556,5 +570,23 @@ mod tests {
         assert!((peak - 100.0).abs() < 1e-3);
         assert!((dvdt - 1000.0).abs() < 1.0);
         assert!((didt - 500.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn measures_switching_window_between_samples() {
+        let t = [0.0, 100e-9];
+        let vds = [0.0_f32, 100.0];
+        let ids = [50.0_f32, 0.0];
+        let (peak, dvdt, didt) =
+            compute_edge_slew_rates(&t, &vds, &ids, 5e-9, 95e-9, 100.0, 50.0, true);
+        assert!((peak - 95.0).abs() < 1e-9);
+        assert!((dvdt - 1000.0).abs() < 1e-9);
+        assert!((didt - 500.0).abs() < 1e-9);
+
+        // The 90% voltage and 10% current crossings lie outside this shorter window.
+        let (peak, dvdt, didt) =
+            compute_edge_slew_rates(&t, &vds, &ids, 5e-9, 85e-9, 100.0, 50.0, true);
+        assert!((peak - 85.0).abs() < 1e-9);
+        assert_eq!((dvdt, didt), (0.0, 0.0));
     }
 }
