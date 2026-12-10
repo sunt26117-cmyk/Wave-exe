@@ -13,6 +13,7 @@ import { renderCompositeScopeDataUrl } from './exporter';
 import { computeMeasurements, MEASUREMENT_DEFINITIONS } from './measurements';
 import { getTimebaseInfo } from './oscilloscopeScale';
 import { GoldenEvaluationResult } from './anomalyScanner';
+import { saveFileDesktopAware } from './desktopBridge';
 
 function esc(s: string): string {
   return s
@@ -216,10 +217,10 @@ export function downloadEngineeringReportHTML(html: string, sourceFileName: stri
   const stem = sourceFileName.replace(/\.[^.]+$/, '');
   const filename = `${stem}_TestReport_${Date.now()}.html`;
   const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
-  const link = document.createElement('a');
-  link.download = filename;
-  link.href = URL.createObjectURL(blob);
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(link.href), 2000);
+  void saveFileDesktopAware(blob, filename, {
+    filterName: 'HTML 工程报告',
+    extensions: ['html'],
+    mimeType: 'text/html;charset=utf-8',
+  });
   return filename;
 }

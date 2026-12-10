@@ -18,6 +18,7 @@ import {
 } from '../parsers/excelParser';
 import type { ExcelImportedSheetPayload } from './excelImportModal';
 import { computeMeasurements, MEASUREMENT_DEFINITIONS } from './measurements';
+import { saveFileDesktopAware } from './desktopBridge';
 
 export interface BatchFileRow {
   fileName: string;
@@ -307,11 +308,11 @@ export function exportBatchResultsCSV(rows: BatchFileRow[], metrics: Measurement
   }
 
   const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8' });
-  const link = document.createElement('a');
   const filename = `Batch_Measurement_Summary_${Date.now()}.csv`;
-  link.download = filename;
-  link.href = URL.createObjectURL(blob);
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(link.href), 2000);
+  void saveFileDesktopAware(blob, filename, {
+    filterName: 'CSV 批量测量汇总',
+    extensions: ['csv'],
+    mimeType: 'text/csv;charset=utf-8',
+  });
   return filename;
 }

@@ -8,7 +8,8 @@ import { WaveformChannel } from '../types/models';
 import { formatEng } from '../engine/canvasRenderer';
 import { escapeHtml } from '../utils/html';
 import { parseWfmBuffer } from '../parsers/wfmParser';
-import { parseLtspiceRawBuffer, parseLtspiceText } from '../parsers/ltspiceParser';
+import { parseLtspiceText } from '../parsers/ltspiceParser';
+import { parseLtspiceRawAccelerated } from './desktopBridge';
 import { analyzeSamplingQuality } from './qualityCheck';
 import { computeBufferFingerprint, computeTextFingerprint, sanitizeMonotonicChannel } from './waveformCompare';
 import { applyCaptureSamplingOptions } from './compareImportHelpers';
@@ -105,7 +106,7 @@ class CaptureImportModalController {
         } else if (item.kind === 'raw') {
           const buf = await item.file.arrayBuffer();
           fingerprint = computeBufferFingerprint(item.file.name, buf);
-          const res = parseLtspiceRawBuffer(buf, opts.colors);
+          const res = await parseLtspiceRawAccelerated(buf, opts.colors);
           rawChannels = res.drawOrder.map((id) => res.channels[id]).filter(Boolean);
           stepCount = (res as any).stepCount || 1;
           formatLabel = stepCount > 1 ? `LTspice RAW (${stepCount} 步)` : 'LTspice RAW';

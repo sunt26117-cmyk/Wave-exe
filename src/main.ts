@@ -21,7 +21,12 @@ import { fitChannelTo125, getTimebaseInfo } from './modules/oscilloscopeScale';
 import { MEASUREMENT_DEFINITIONS, CUSTOM_MEASUREMENT_PRESETS } from './modules/measurements';
 import { estimateSpeedFromSignal, computeTwoChannelPhaseDiff } from './modules/motorAnalysis';
 import { runBatchAnalysisOnFiles, exportBatchResultsCSV, BatchFileRow } from './modules/batchAnalyzer';
-import { isTauriDesktop } from './modules/desktopBridge';
+import {
+  getAppFullscreenState,
+  isTauriDesktop,
+  takeStartupFilesNative,
+  toggleAppFullscreen,
+} from './modules/desktopBridge';
 import { escapeHtml } from './utils/html';
 import {
   loadPresets,
@@ -370,7 +375,11 @@ window.addEventListener('DOMContentLoaded', () => {
       await app.reloadTabFromFile(tabId, file);
       syncLtspiceWatchUI();
     },
-    () => syncLtspiceWatchUI()
+    () => syncLtspiceWatchUI(),
+    async (tabId, info) => {
+      await app.reloadTabFromNativeFile(tabId, info);
+      syncLtspiceWatchUI();
+    }
   );
 
   // Re-measure Compare / Filter live preview canvas when switched/shown inside Tool Drawer
@@ -523,6 +532,64 @@ window.addEventListener('DOMContentLoaded', () => {
   window.addEventListener('wvp-scope-tabs-change', syncOpenComparePanel);
 
   syncLtspiceWatchUI();
+
+  // Desktop Fullscreen button + F11 shortcut + accidental F5/Ctrl+R refresh protection
+  const fsBtn = document.getElementById('fullscreenBtn');
+  const syncFullscreenBtn = (isFs: boolean) => {
+    if (!fsBtn) return;
+    fsBtn.setAttribute('aria-pressed', isFs ? 'true' : 'false');
+    fsBtn.setAttribute('data-tooltip', isFs ? '退出全屏模式' : '切换全屏模式');
+    const enterIcon = fsBtn.querySelector('[data-icon="enter"]');
+    const exitIcon = fsBtn.querySelector('[data-icon="exit"]');
+    if (enterIcon) enterIcon.classList.toggle('hidden', isFs);
+    if (exitIcon) exitIcon.classList.toggle('hidden', !isFs);
+  };
+  const handleToggleFullscreen = async () => {
+    try {
+      const next = await toggleAppFullscreen();
+      syncFullscreenBtn(next);
+      window.setTimeout(() => app.handleResize(), 80);
+    } catch (err: any) {
+      app.showToast(`切换全屏失败：${err?.message || err}`, 'warn');
+    }
+  };
+  fsBtn?.addEventListener('click', () => {
+    void handleToggleFullscreen();
+  });
+  document.addEventListener('fullscreenchange', () => {
+    syncFullscreenBtn(Boolean(document.fullscreenElement));
+    app.handleResize();
+  });
+  void getAppFullscreenState().then(syncFullscreenBtn);
+
+  window.addEventListener('keydown', (e: KeyboardEvent) => {
+    if (e.key === 'F11') {
+      e.preventDefault();
+      void handleToggleFullscreen();
+      return;
+    }
+    if (isTauriDesktop()) {
+      const isReloadKey =
+        e.key === 'F5' || ((e.ctrlKey || e.metaKey) && (e.key === 'r' || e.key === 'R'));
+      if (isReloadKey) {
+        e.preventDefault();
+        app.showToast('桌面版已屏蔽页面刷新快捷键，防止意外清空已打开的波形。', 'info');
+      }
+    }
+  });
+
+  // Auto-open any waveform files dragged onto the EXE icon or passed via CLI args
+  if (isTauriDesktop()) {
+    void takeStartupFilesNative()
+      .then((startupFiles) => {
+        if (startupFiles && startupFiles.length > 0) {
+          void app.openNativePickedFiles(startupFiles);
+        }
+      })
+      .catch(() => {
+        // ignore startup CLI arg lookup errors
+      });
+  }
 });
 
 function bindToolbarActions() {
@@ -550,9 +617,10 @@ function bindToolbarActions() {
 
   document.getElementById('watchLtspiceBtn')?.addEventListener('click', async () => {
     if (!ltspiceWatcher) return;
-    const res = await ltspiceWatcher.pickAndWatch(async (file) => {
-      return await app.openFileDirectInTab(file);
-    });
+    const res = await ltspiceWatcher.pickAndWatch(
+      async (file) => await app.openFileDirectInTab(file),
+      async (info) => await app.openNativeFileDirectInTab(info)
+    );
     if (!res.ok && res.reason) {
       app.showToast(res.reason, 'warn');
     } else if (res.ok) {

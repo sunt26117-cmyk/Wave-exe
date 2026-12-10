@@ -7,6 +7,7 @@
  */
 import JSZip from 'jszip';
 import { PYTHON_BUNDLE_FILES, type PythonBundleFile } from './pythonBundle.generated';
+import { saveFileDesktopAware } from '../desktopBridge';
 
 export type { PythonBundleFile };
 export { PYTHON_BUNDLE_FILES };
@@ -18,12 +19,9 @@ export async function downloadPythonBundleZip(): Promise<void> {
   }
 
   const blob = await zip.generateAsync({ type: 'blob' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = 'bldc_foc_dyno_v2_python.zip';
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+  await saveFileDesktopAware(blob, 'bldc_foc_dyno_v2_python.zip', {
+    filterName: 'ZIP 压缩包',
+    extensions: ['zip'],
+    mimeType: 'application/zip',
+  });
 }

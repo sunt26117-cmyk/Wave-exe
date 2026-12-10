@@ -1,4 +1,5 @@
 import { computeXYView, getXYViewInput } from './xyViewData';
+import { saveDataUrlDesktopAware, saveFileDesktopAware } from './desktopBridge';
 /**
  * Waveform Viewer Pro - Crop Export (CSV/JSON) & Composite High-DPI PNG Screenshot Engine
  */
@@ -138,12 +139,12 @@ export function exportCroppedWaveformCSV(
   }
 
   const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8' });
-  const link = document.createElement('a');
   const stem = tab.fileName.replace(/\.[^.]+$/, '');
-  link.download = `${stem}_crop.csv`;
-  link.href = URL.createObjectURL(blob);
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(link.href), 2000);
+  void saveFileDesktopAware(blob, `${stem}_crop.csv`, {
+    filterName: 'CSV 切片数据',
+    extensions: ['csv'],
+    mimeType: 'text/csv;charset=utf-8',
+  });
 
   return { rowCount };
 }
@@ -199,12 +200,12 @@ export function exportCroppedWaveformJSON(
   };
 
   const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
-  const link = document.createElement('a');
   const stem = tab.fileName.replace(/\.[^.]+$/, '');
-  link.download = `${stem}_crop.json`;
-  link.href = URL.createObjectURL(blob);
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(link.href), 2000);
+  void saveFileDesktopAware(blob, `${stem}_crop.json`, {
+    filterName: 'JSON 切片数据',
+    extensions: ['json'],
+    mimeType: 'application/json',
+  });
 
   return { rowCount };
 }
@@ -425,10 +426,10 @@ export function captureCompositeScopePNG(
     cachedSpectrum,
     theme
   );
-  const link = document.createElement('a');
-  link.download = filename;
-  link.href = dataUrl;
-  link.click();
+  void saveDataUrlDesktopAware(dataUrl, filename, {
+    filterName: 'PNG 图片',
+    extensions: ['png'],
+  });
 
   return filename;
 }

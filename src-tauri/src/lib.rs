@@ -4,7 +4,10 @@ mod rom_engine;
 mod thermal_solver_engine;
 mod waveform_engine;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::UNIX_EPOCH;
 use tauri::ipc::{InvokeBody, Request, Response};
 use tauri_plugin_dialog::DialogExt;
 
@@ -17,10 +20,84 @@ pub struct NativePickedFileInfo {
     pub size_bytes: u64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeFileStat {
+    pub exists: bool,
+    pub size_bytes: u64,
+    pub modified_ms: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WriteLocalFileMeta {
+    file_path: String,
+    byte_len: usize,
+}
+
+struct StartupFilesState(Mutex<Vec<NativePickedFileInfo>>);
+
+fn build_picked_file_info(path_buf: PathBuf) -> NativePickedFileInfo {
+    let file_name = path_buf
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let ext = path_buf
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let size_bytes = std::fs::metadata(&path_buf).map(|m| m.len()).unwrap_or(0);
+    NativePickedFileInfo {
+        path: path_buf.to_string_lossy().into_owned(),
+        file_name,
+        ext,
+        size_bytes,
+    }
+}
+
+fn file_path_to_pathbuf(fp: tauri_plugin_dialog::FilePath) -> PathBuf {
+    let fallback_str = fp.to_string();
+    match fp.into_path() {
+        Ok(p) => p,
+        Err(_) => {
+            let cleaned = fallback_str
+                .strip_prefix("file:///")
+                .or_else(|| fallback_str.strip_prefix("file://"))
+                .unwrap_or(&fallback_str);
+            PathBuf::from(cleaned)
+        }
+    }
+}
+
+fn collect_startup_files() -> Vec<NativePickedFileInfo> {
+    let mut files = Vec::new();
+    for arg in std::env::args().skip(1) {
+        let trimmed = arg.trim();
+        if trimmed.is_empty() || trimmed.starts_with('-') {
+            continue;
+        }
+        if let Ok(resolved) = waveform_engine::validate_readable_waveform_path(trimmed) {
+            files.push(build_picked_file_info(resolved));
+        }
+    }
+    files
+}
+
 fn extract_raw_body(request: &Request<'_>) -> Result<Vec<u8>, String> {
     match request.body() {
         InvokeBody::Raw(bytes) => Ok(bytes.clone()),
         InvokeBody::Json(_) => Err("原生高性能计算接口仅接受 WAVEIPC1 原始二进制请求体。".to_string()),
+    }
+}
+
+/// Returns and clears any valid waveform files passed via OS command-line args (drag onto EXE / file open-with).
+#[tauri::command]
+fn take_startup_files(state: tauri::State<'_, StartupFilesState>) -> Vec<NativePickedFileInfo> {
+    match state.0.lock() {
+        Ok(mut guard) => std::mem::take(&mut *guard),
+        Err(_) => Vec::new(),
     }
 }
 
@@ -51,47 +128,167 @@ async fn pick_waveform_files(
     let mut result = Vec::new();
     if let Some(files) = picked_opt {
         for fp in files {
-            let fallback_str = fp.to_string();
-            let path_buf = match fp.into_path() {
-                Ok(p) => p,
-                Err(_) => {
-                    let cleaned = fallback_str
-                        .strip_prefix("file:///")
-                        .or_else(|| fallback_str.strip_prefix("file://"))
-                        .unwrap_or(&fallback_str);
-                    std::path::PathBuf::from(cleaned)
-                }
-            };
-            let file_name = path_buf
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("unknown")
-                .to_string();
-            let ext = path_buf
-                .extension()
-                .and_then(|s| s.to_str())
-                .map(|s| s.to_ascii_lowercase())
-                .unwrap_or_default();
-            let size_bytes = std::fs::metadata(&path_buf).map(|m| m.len()).unwrap_or(0);
-            result.push(NativePickedFileInfo {
-                path: path_buf.to_string_lossy().into_owned(),
-                file_name,
-                ext,
-                size_bytes,
-            });
+            result.push(build_picked_file_info(file_path_to_pathbuf(fp)));
         }
     }
     Ok(result)
 }
 
-/// Parses an LTspice binary `.raw` file directly from disk via memmap2 + rayon multi-core engine.
+/// Opens a single-file native OS picker for LTspice live file watching.
+#[tauri::command]
+async fn pick_single_watch_file(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<Option<NativePickedFileInfo>, String> {
+    let picked_opt = tauri::async_runtime::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .set_parent(&window)
+            .set_title("选择要实时监听的 LTspice / 波形文件 — WAVE-Test Pro")
+            .add_filter("LTspice 与波形文件", &["raw", "txt", "csv", "tsv", "dat"])
+            .add_filter("所有文件", &["*"])
+            .blocking_pick_file()
+    })
+    .await
+    .map_err(|e| format!("文件监听选择框异常: {}", e))?;
+
+    Ok(picked_opt.map(|fp| build_picked_file_info(file_path_to_pathbuf(fp))))
+}
+
+/// Returns lightweight local file metadata (existence, size, mtime ms) for native LTspice live watching.
+#[tauri::command]
+async fn stat_local_file(file_path: String) -> Result<NativeFileStat, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let trimmed = file_path.trim();
+        if trimmed.is_empty() {
+            return Ok(NativeFileStat {
+                exists: false,
+                size_bytes: 0,
+                modified_ms: 0,
+            });
+        }
+        match std::fs::metadata(trimmed) {
+            Ok(meta) if meta.is_file() => {
+                let modified_ms = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                Ok(NativeFileStat {
+                    exists: true,
+                    size_bytes: meta.len(),
+                    modified_ms,
+                })
+            }
+            _ => Ok(NativeFileStat {
+                exists: false,
+                size_bytes: 0,
+                modified_ms: 0,
+            }),
+        }
+    })
+    .await
+    .map_err(|e| format!("读取文件状态线程异常: {}", e))?
+}
+
+/// Opens a native OS Save-As dialog anchored to the main window and returns the chosen path.
+#[tauri::command]
+async fn pick_save_file_path(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    default_name: String,
+    filter_name: String,
+    extensions: Vec<String>,
+) -> Result<Option<String>, String> {
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        let mut builder = app
+            .dialog()
+            .file()
+            .set_parent(&window)
+            .set_title("另存为 — WAVE-Test Pro")
+            .set_file_name(&default_name);
+        let ext_refs: Vec<&str> = extensions.iter().map(|s| s.as_str()).collect();
+        if !ext_refs.is_empty() {
+            builder = builder.add_filter(&filter_name, &ext_refs);
+        }
+        builder.add_filter("所有文件", &["*"]).blocking_save_file()
+    })
+    .await
+    .map_err(|e| format!("保存对话框异常: {}", e))?;
+
+    Ok(picked.map(|fp| file_path_to_pathbuf(fp).to_string_lossy().into_owned()))
+}
+
+/// Writes raw binary bytes (encoded in a WAVEIPC1 frame) directly to a user-chosen local path.
+#[tauri::command]
+async fn write_local_file_raw(request: Request<'_>) -> Result<u64, String> {
+    let frame = extract_raw_body(&request)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let (meta, payload): (WriteLocalFileMeta, &[u8]) = ipc_codec::decode_ipc_frame(&frame)?;
+        let target = meta.file_path.trim();
+        if target.is_empty() {
+            return Err("目标保存路径为空。".to_string());
+        }
+        if meta.byte_len > payload.len() {
+            return Err("待写入文件数据长度越界。".to_string());
+        }
+        std::fs::write(target, &payload[..meta.byte_len])
+            .map_err(|e| format!("写入本地文件失败: {}", e))?;
+        Ok(meta.byte_len as u64)
+    })
+    .await
+    .map_err(|e| format!("写入本地文件线程异常: {}", e))?
+}
+
+/// Toggles native desktop window fullscreen state and returns the new fullscreen boolean.
+#[tauri::command]
+fn toggle_window_fullscreen(window: tauri::WebviewWindow) -> Result<bool, String> {
+    let current = window
+        .is_fullscreen()
+        .map_err(|e| format!("读取窗口全屏状态失败: {}", e))?;
+    let next = !current;
+    window
+        .set_fullscreen(next)
+        .map_err(|e| format!("切换全屏状态失败: {}", e))?;
+    Ok(next)
+}
+
+/// Returns whether the native desktop window is currently in fullscreen mode.
+#[tauri::command]
+fn is_window_fullscreen(window: tauri::WebviewWindow) -> Result<bool, String> {
+    window
+        .is_fullscreen()
+        .map_err(|e| format!("读取窗口全屏状态失败: {}", e))
+}
+
+/// Fast zero-allocation header & run-boundary inspection for huge LTspice binary `.raw` files.
+#[tauri::command]
+async fn inspect_ltspice_raw_native(
+    file_path: String,
+) -> Result<waveform_engine::NativeRawInspectResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        waveform_engine::inspect_ltspice_raw_file(&file_path)
+    })
+    .await
+    .map_err(|e| format!("读取 .raw 文件头线程异常: {}", e))?
+}
+
+/// Parses an LTspice binary `.raw` file directly from disk into a `WAVEBIN2` shared-timebase packet.
 #[tauri::command]
 async fn parse_ltspice_raw_native(
     file_path: String,
     max_channels: Option<usize>,
+    selected_vars: Option<Vec<usize>>,
+    selected_runs: Option<Vec<usize>>,
 ) -> Result<Response, String> {
     let packet = tauri::async_runtime::spawn_blocking(move || {
-        waveform_engine::parse_ltspice_raw_file_to_packet(&file_path, max_channels)
+        waveform_engine::parse_ltspice_raw_file_to_packet_v2(
+            &file_path,
+            max_channels,
+            selected_vars.as_deref(),
+            selected_runs.as_deref(),
+        )
     })
     .await
     .map_err(|e| format!("原生解析线程异常: {}", e))??;
@@ -238,10 +435,20 @@ async fn native_rom_extract_steps_parallel(request: Request<'_>) -> Result<Respo
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let startup_files = collect_startup_files();
     tauri::Builder::default()
+        .manage(StartupFilesState(Mutex::new(startup_files)))
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
+            take_startup_files,
             pick_waveform_files,
+            pick_single_watch_file,
+            stat_local_file,
+            pick_save_file_path,
+            write_local_file_raw,
+            toggle_window_fullscreen,
+            is_window_fullscreen,
+            inspect_ltspice_raw_native,
             parse_ltspice_raw_native,
             read_local_file_bytes,
             native_minmax_decimate,

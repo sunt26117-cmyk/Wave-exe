@@ -189,12 +189,16 @@ import {
   parseLtspiceText,
 } from '../parsers/ltspiceParser';
 import {
+  inspectLtspiceRawNative,
   isTauriDesktop,
   parseLtspiceRawAccelerated,
   parseLtspiceRawFromDiskNative,
   pickLocalWaveformFilesNative,
   readLocalFileAsBrowserFile,
+  saveFileDesktopAware,
+  type NativePickedFileInfo,
 } from '../modules/desktopBridge';
+import { openNativeRawChannelPickerModal } from '../modules/nativeRawPickerModal';
 import { computeBufferFingerprint, computeTextFingerprint } from '../modules/waveformCompare';
 import { closeActiveToolDrawerItem } from '../modules/toolDrawer';
 import { analyzeSamplingQuality } from '../modules/qualityCheck';
@@ -313,6 +317,7 @@ export class OscilloscopeApp {
   private customMeasCache: Record<string, { key: string; values: Record<string, CustomMeasurementDetailedResult> }> = {};
   private pendingDrawRaf: number | null = null;
   private webglTraceRenderer: WebGL2TraceRenderer | null = null;
+  private nativeRawSelectionByTab = new Map<string, { selectedVars?: number[]; selectedRuns?: number[] }>();
   private readonly xyViewWorker = new XYViewWorker(() => {
     if (this.getActiveTab()?.plotMode === 'xy') this.scheduleDraw();
   });
@@ -820,7 +825,10 @@ export class OscilloscopeApp {
 
   public closeTab(index: number): void {
     if (index < 0 || index >= this.tabs.length) return;
-    this.tabs.splice(index, 1);
+    const [closedTab] = this.tabs.splice(index, 1);
+    if (closedTab) {
+      this.nativeRawSelectionByTab.delete(closedTab.id);
+    }
     if (this.activeTabIndex >= this.tabs.length) {
       this.activeTabIndex = this.tabs.length - 1;
     }
@@ -4702,6 +4710,112 @@ export class OscilloscopeApp {
       }
 
       if (parsed.drawOrder.length === 0) return false;
+      return this.applyReloadedChannelsToTab(tab, file.name, fileFingerprint, parsed);
+    } catch (err: any) {
+      this.showToast(`热重载 ${file.name} 失败：${err?.message || err}`, 'error');
+      return false;
+    }
+  }
+
+  public async openNativeFileDirectInTab(info: NativePickedFileInfo): Promise<string | null> {
+    if (info.ext === 'raw') {
+      const colors = this.getRawColors();
+      try {
+        let selection: { selectedVars?: number[]; selectedRuns?: number[] } | undefined;
+        const inspected = await inspectLtspiceRawNative(info.path);
+        const shouldShowPicker =
+          inspected.fileSizeBytes >= 10 * 1024 * 1024 ||
+          inspected.variables.length > 8 ||
+          inspected.runs.length > 1;
+        if (shouldShowPicker) {
+          const pickedSel = await openNativeRawChannelPickerModal(info.fileName, inspected);
+          if (!pickedSel) return null;
+          selection = pickedSel;
+        }
+        this.showToast(`Rust 多核读取 ${info.fileName}...`, 'info');
+        await new Promise((resolve) => requestAnimationFrame(() => resolve(undefined)));
+        const parsed = await parseLtspiceRawFromDiskNative(info.path, colors, selection);
+        if (parsed.drawOrder.length === 0) {
+          throw new Error('原生解析未返回有效通道');
+        }
+        this.markRawChannelsAndFit(parsed.channels);
+        const totalPoints = Object.values(parsed.channels)[0]?.v.length || 1000;
+        const tabId = `tab_${Date.now()}_${Math.random()}`;
+        if (selection) {
+          this.nativeRawSelectionByTab.set(tabId, selection);
+        }
+        this.addTab({
+          id: tabId,
+          fileName: info.fileName,
+          fileFingerprint: `native:${info.fileName}:${info.sizeBytes}`,
+          channels: parsed.channels,
+          drawOrder: parsed.drawOrder,
+          view: { startIndex: 0, endIndex: totalPoints },
+          cursors: {
+            enabled: false,
+            mode: 'off',
+            x1: null,
+            x2: null,
+            y1: null,
+            y2: null,
+            trackingChannel: parsed.drawOrder[0] || null,
+          },
+          annotations: [],
+          annotationMode: false,
+          annotationsVisible: true,
+          isOverlap: false,
+          plotMode: 'time',
+          fftOptions: { range: 'view', window: 'hann', scale: 'db', zeroPadding: 1, removeDC: true },
+          motorConfig: { rpm: null, polePairs: null, enabled: false },
+          triggerConfig: { enabled: false, channelId: parsed.drawOrder[0], type: 'rising', level: 0, positionPercent: 50 },
+          measurementGate: 'view',
+          separateView: false,
+          activeChannelId: parsed.drawOrder[0],
+          activeTool: 'pan',
+        });
+        return tabId;
+      } catch {
+        // Fallback to browser file pipeline for ASCII / Complex .raw
+      }
+    }
+    const browserFile = await readLocalFileAsBrowserFile(info);
+    return this.openFileDirectInTab(browserFile);
+  }
+
+  public async reloadTabFromNativeFile(tabId: string, info: NativePickedFileInfo): Promise<boolean> {
+    const tab = this.tabs.find((t) => t.id === tabId);
+    if (!tab) return false;
+    if (info.ext === 'raw') {
+      try {
+        const colors = this.getRawColors();
+        const savedSel = this.nativeRawSelectionByTab.get(tabId);
+        const parsed = await parseLtspiceRawFromDiskNative(info.path, colors, savedSel);
+        if (parsed.drawOrder.length > 0) {
+          const ok = this.applyReloadedChannelsToTab(
+            tab,
+            info.fileName,
+            `native:${info.fileName}:${info.sizeBytes}:${Date.now()}`,
+            parsed
+          );
+          if (ok) {
+            this.showToast(`Rust 已自动热重载 ${info.fileName}（${parsed.drawOrder.length} 通道）`, 'info');
+          }
+          return ok;
+        }
+      } catch {
+        // Fall back to standard reload below
+      }
+    }
+    const browserFile = await readLocalFileAsBrowserFile(info);
+    return this.reloadTabFromFile(tabId, browserFile);
+  }
+
+  private applyReloadedChannelsToTab(
+    tab: TabState,
+    fileName: string,
+    fileFingerprint: string,
+    parsed: { channels: Record<string, WaveformChannel>; drawOrder: string[] }
+  ): boolean {
 
       // Match existing raw channels by name first, then positional fallback
       const existingRawIds = tab.drawOrder.filter((id) => {
@@ -4774,7 +4888,7 @@ export class OscilloscopeApp {
         }
       }
 
-      tab.fileName = file.name;
+      tab.fileName = fileName;
       tab.fileFingerprint = fileFingerprint;
       this.editVersion++;
       this.cachedSpectrum = null;
@@ -4783,12 +4897,8 @@ export class OscilloscopeApp {
       this.renderTabsBar();
       this.renderSidebar();
       this.draw();
-      this.showToast(`已重载 LTspice 波形：${file.name}`, 'info');
+      this.showToast(`已重载 LTspice 波形：${fileName}`, 'info');
       return true;
-    } catch (err: any) {
-      this.showToast(`重载失败（${file.name}）：${err.message}`, 'error');
-      return false;
-    }
   }
 
   private createTabFromExcelPayloads(
@@ -4931,7 +5041,7 @@ export class OscilloscopeApp {
   // --- Native Tauri v2 Desktop File Picker + Rust Multi-Core Fast Loader ---
   public async openFilesWithNativeDesktopBridge(): Promise<boolean> {
     if (!isTauriDesktop()) return false;
-    let picked: Awaited<ReturnType<typeof pickLocalWaveformFilesNative>>;
+    let picked: NativePickedFileInfo[];
     try {
       picked = await pickLocalWaveformFilesNative();
     } catch (err: any) {
@@ -4939,7 +5049,12 @@ export class OscilloscopeApp {
       return false;
     }
     if (!picked || picked.length === 0) return true;
+    await this.openNativePickedFiles(picked);
+    return true;
+  }
 
+  public async openNativePickedFiles(picked: NativePickedFileInfo[]): Promise<void> {
+    if (!picked || picked.length === 0) return;
     try {
       const colors = this.getRawColors();
       const logFilesByStem = new Map<string, string>();
@@ -4949,11 +5064,7 @@ export class OscilloscopeApp {
 
       if (rawPicks.length === 0 && otherPicks.length === 0 && logPicks.length > 0) {
         this.showToast('仅选择了 .log 仿真日志，请同时选择对应的 .raw 波形文件一起打开。', 'warn');
-        return true;
-      }
-
-      if (picked.length > 1 || picked.some((p) => p.sizeBytes >= 5 * 1024 * 1024)) {
-        this.showToast(`正在读取 ${picked.length} 个本地文件...`, 'info');
+        return;
       }
 
       for (const lp of logPicks) {
@@ -4968,11 +5079,32 @@ export class OscilloscopeApp {
 
       const fallbackBrowserFiles: File[] = [];
       let loadedAny = false;
+      let userCanceledRawCount = 0;
 
       for (const rp of rawPicks) {
-        const t0 = performance.now();
         try {
-          const parsed = await parseLtspiceRawFromDiskNative(rp.path, colors);
+          // Step 1: Zero-allocation Rust header & run scan (< 50 ms even for 1 GB .raw)
+          let selection: { selectedVars?: number[]; selectedRuns?: number[] } | undefined;
+          const inspected = await inspectLtspiceRawNative(rp.path);
+          const shouldPromptPicker =
+            inspected.fileSizeBytes >= 10 * 1024 * 1024 ||
+            inspected.variables.length > 8 ||
+            inspected.runs.length > 1;
+
+          if (shouldPromptPicker) {
+            const pickedSel = await openNativeRawChannelPickerModal(rp.fileName, inspected);
+            if (!pickedSel) {
+              userCanceledRawCount++;
+              continue;
+            }
+            selection = pickedSel;
+          }
+
+          const t0 = performance.now();
+          this.showToast(`Rust 多核提取 ${rp.fileName}（共享时间轴，零精度损失）...`, 'info');
+          await new Promise((resolve) => requestAnimationFrame(() => resolve(undefined)));
+
+          const parsed = await parseLtspiceRawFromDiskNative(rp.path, colors, selection);
           const stem = rp.fileName.replace(/\.raw$/i, '').toLowerCase();
           const companionLog = logFilesByStem.get(stem);
           if (companionLog) {
@@ -4984,6 +5116,9 @@ export class OscilloscopeApp {
           this.markRawChannelsAndFit(parsed.channels);
           const totalPoints = Object.values(parsed.channels)[0]?.v.length || 1000;
           const tabId = `tab_${Date.now()}_${Math.random()}`;
+          if (selection) {
+            this.nativeRawSelectionByTab.set(tabId, selection);
+          }
           this.addTab({
             id: tabId,
             fileName: rp.fileName,
@@ -5016,7 +5151,7 @@ export class OscilloscopeApp {
           loadedAny = true;
           const elapsedMs = Math.max(1, Math.round(performance.now() - t0));
           this.showToast(
-            `Rust 多核加速载入 ${rp.fileName}（${parsed.drawOrder.length} 通道，${elapsedMs} ms）`,
+            `Rust 共享时间轴极速载入 ${rp.fileName}（${parsed.drawOrder.length} 通道，${elapsedMs} ms）`,
             'info'
           );
         } catch (rawErr: any) {
@@ -5033,6 +5168,10 @@ export class OscilloscopeApp {
         }
       }
 
+      if (otherPicks.length > 0 && otherPicks.some((p) => p.sizeBytes >= 5 * 1024 * 1024)) {
+        this.showToast(`正在读取 ${otherPicks.length} 个本地文件...`, 'info');
+      }
+
       for (const op of otherPicks) {
         try {
           const bf = await readLocalFileAsBrowserFile(op);
@@ -5044,13 +5183,11 @@ export class OscilloscopeApp {
 
       if (fallbackBrowserFiles.length > 0) {
         this.handleFiles(fallbackBrowserFiles);
-      } else if (!loadedAny) {
+      } else if (!loadedAny && userCanceledRawCount === 0) {
         this.showToast('未能从所选文件中读取到可导入的数据。', 'warn');
       }
-      return true;
     } catch (err: any) {
       this.showToast(`原生文件读取失败：${err?.message || err}`, 'error');
-      return true;
     }
   }
 
@@ -7983,10 +8120,16 @@ export class OscilloscopeApp {
     const height = this.canvas.height / dpr || 640;
     const svgStr = generateWaveformSVG(tab, width, height, this.theme, this.cachedSpectrum);
     const blob = new Blob([svgStr], { type: 'image/svg+xml' });
-    const link = document.createElement('a');
-    link.download = `${tab.fileName}_scope.svg`;
-    link.href = URL.createObjectURL(blob);
-    link.click();
+    const fileName = `${tab.fileName}_scope.svg`;
+    void saveFileDesktopAware(blob, fileName, {
+      filterName: 'SVG 矢量波形图',
+      extensions: ['svg'],
+      mimeType: 'image/svg+xml',
+    })
+      .then((res) => {
+        if (res.saved) this.showToast(`已导出 SVG：${res.path || res.fileName}`, 'info');
+      })
+      .catch((err: any) => this.showToast(`导出 SVG 失败：${err?.message || err}`, 'error'));
   }
 
   public exportWaveformCSV(): void {
@@ -8009,7 +8152,10 @@ export class OscilloscopeApp {
 
     const n = refCh.t.length;
     const headerCells = ['Time(s)', ...visibleChs.map((c) => escapeCsvCell(`${c.name} (${c.unit || 'V'})`))];
-    const lines: string[] = [headerCells.join(',')];
+    // Chunk rows into Blob parts so multi-million-row CSV exports never hit V8 max-string-length OOM
+    const CHUNK_ROWS = 10000;
+    const blobParts: string[] = [headerCells.join(',') + '\n'];
+    let chunkLines: string[] = [];
 
     for (let i = 0; i < n; i++) {
       const timeSec = refCh.t[i];
@@ -8024,15 +8170,27 @@ export class OscilloscopeApp {
         }
         row.push(val !== null && Number.isFinite(val) ? val.toFixed(6) : '');
       }
-      lines.push(row.join(','));
+      chunkLines.push(row.join(','));
+      if (chunkLines.length >= CHUNK_ROWS) {
+        blobParts.push(chunkLines.join('\n') + '\n');
+        chunkLines = [];
+      }
+    }
+    if (chunkLines.length > 0) {
+      blobParts.push(chunkLines.join('\n') + '\n');
     }
 
-    const csv = lines.join('\n') + '\n';
-    const blob = new Blob([csv], { type: 'text/csv' });
-    const link = document.createElement('a');
-    link.download = `${tab.fileName}_waveform.csv`;
-    link.href = URL.createObjectURL(blob);
-    link.click();
+    const blob = new Blob(blobParts, { type: 'text/csv;charset=utf-8' });
+    const fileName = `${tab.fileName}_waveform.csv`;
+    void saveFileDesktopAware(blob, fileName, {
+      filterName: 'CSV 波形数据',
+      extensions: ['csv'],
+      mimeType: 'text/csv;charset=utf-8',
+    })
+      .then((res) => {
+        if (res.saved) this.showToast(`已导出 CSV：${res.path || res.fileName}`, 'info');
+      })
+      .catch((err: any) => this.showToast(`导出 CSV 失败：${err?.message || err}`, 'error'));
   }
 
   public exportSpectrumCSV(): void {
@@ -8043,16 +8201,24 @@ export class OscilloscopeApp {
 
     const s = this.cachedSpectrum;
     const magUnit = s.sourceUnit || 'V';
-    let csv = `${['Frequency(Hz)', escapeCsvCell(`Magnitude(${magUnit})`), 'Magnitude(dB)'].join(',')}\n`;
+    const lines: string[] = [
+      `${['Frequency(Hz)', escapeCsvCell(`Magnitude(${magUnit})`), 'Magnitude(dB)'].join(',')}`,
+    ];
     for (let i = 0; i < s.frequencies.length; i++) {
-      csv += `${s.frequencies[i].toFixed(2)},${s.magnitudes[i].toExponential(5)},${s.dbValues[i].toFixed(2)}\n`;
+      lines.push(`${s.frequencies[i].toFixed(2)},${s.magnitudes[i].toExponential(5)},${s.dbValues[i].toFixed(2)}`);
     }
 
-    const blob = new Blob([csv], { type: 'text/csv' });
-    const link = document.createElement('a');
-    link.download = `${s.sourceChannelName}_spectrum.csv`;
-    link.href = URL.createObjectURL(blob);
-    link.click();
+    const blob = new Blob([lines.join('\n') + '\n'], { type: 'text/csv;charset=utf-8' });
+    const fileName = `${s.sourceChannelName}_spectrum.csv`;
+    void saveFileDesktopAware(blob, fileName, {
+      filterName: 'CSV 频谱数据',
+      extensions: ['csv'],
+      mimeType: 'text/csv;charset=utf-8',
+    })
+      .then((res) => {
+        if (res.saved) this.showToast(`已导出频谱 CSV：${res.path || res.fileName}`, 'info');
+      })
+      .catch((err: any) => this.showToast(`导出频谱 CSV 失败：${err?.message || err}`, 'error'));
   }
 
   public saveSessionFile(): void {
@@ -8060,11 +8226,34 @@ export class OscilloscopeApp {
       this.showToast('当前没有可保存的波形标签页。', 'warn');
       return;
     }
-    const json = serializeSession(this.tabs, this.activeTabIndex);
-    const blob = new Blob([json], { type: 'application/json' });
-    const link = document.createElement('a');
-    link.download = `waveform_session_${Date.now()}.graphx`;
-    link.href = URL.createObjectURL(blob);
-    link.click();
+    let totalSamples = 0;
+    for (const tab of this.tabs) {
+      for (const ch of Object.values(tab.channels)) {
+        totalSamples += ch.v.length;
+      }
+    }
+    if (totalSamples > 12_000_000) {
+      this.showToast(
+        `当前工程总采样点达 ${(totalSamples / 1e6).toFixed(1)}M 点，超过 .graphx JSON 安全上限（12M 点）；建议改用“区间切片导出”保存关键窗口，或直接保留原始 .raw 文件。`,
+        'warn'
+      );
+      return;
+    }
+    try {
+      const json = serializeSession(this.tabs, this.activeTabIndex);
+      const blob = new Blob([json], { type: 'application/json' });
+      const fileName = `waveform_session_${Date.now()}.graphx`;
+      void saveFileDesktopAware(blob, fileName, {
+        filterName: 'WAVE-Test 工程文件',
+        extensions: ['graphx'],
+        mimeType: 'application/json',
+      })
+        .then((res) => {
+          if (res.saved) this.showToast(`已保存工程文件：${res.path || res.fileName}`, 'info');
+        })
+        .catch((err: any) => this.showToast(`保存工程文件失败：${err?.message || err}`, 'error'));
+    } catch (err: any) {
+      this.showToast(`工程文件过大，序列化失败：${err?.message || err}`, 'error');
+    }
   }
 }

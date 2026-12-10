@@ -595,3 +595,229 @@ test('normalizeTauriBinaryResponse & desktop file picker handle all Tauri v2 IPC
   assert.ok(capConf.permissions.includes('dialog:default'));
 });
 
+function encodeWavebin2Packet(
+  meta: {
+    title: string;
+    plotName: string;
+    stepCount: number;
+    totalRunCount: number;
+    loadedRunCount: number;
+    truncatedChannelCount: number;
+    maxChannelsLimit: number;
+    runs: Array<{ runIndex: number; pointCount: number }>;
+    channels: Array<{ id: string; name: string; unit: string; runIndex: number; sampleCount: number }>;
+  },
+  runTimebases: Float64Array[],
+  channelValues: Float32Array[]
+): ArrayBuffer {
+  const metaBytes = new TextEncoder().encode(JSON.stringify(meta));
+  const headerPadded = align8(12 + metaBytes.byteLength);
+  let totalBytes = headerPadded;
+  for (const t of runTimebases) totalBytes += align8(t.byteLength);
+  for (const v of channelValues) totalBytes += align8(v.byteLength);
+
+  const out = new ArrayBuffer(totalBytes);
+  const u8 = new Uint8Array(out);
+  const dv = new DataView(out);
+  const magic = 'WAVEBIN2';
+  for (let i = 0; i < 8; i++) u8[i] = magic.charCodeAt(i);
+  dv.setUint32(8, metaBytes.byteLength, true);
+  u8.set(metaBytes, 12);
+
+  let offset = headerPadded;
+  for (const t of runTimebases) {
+    for (let i = 0; i < t.length; i++) dv.setFloat64(offset + i * 8, t[i], true);
+    offset = align8(offset + t.byteLength);
+  }
+  for (const v of channelValues) {
+    for (let i = 0; i < v.length; i++) dv.setFloat32(offset + i * 4, v[i], true);
+    offset = align8(offset + v.byteLength);
+  }
+  return out;
+}
+
+test('WAVEBIN2 decoder shares f64 timebase per run, caps default visible traces, and normalizeTauriBinaryResponse is zero-copy', () => {
+  // Zero-copy check for ArrayBuffer and full-buffer Uint8Array
+  const origBuf = new ArrayBuffer(32);
+  const fullView = new Uint8Array(origBuf);
+  fullView[0] = 0x55;
+  fullView[31] = 0xaa;
+  assert.equal(normalizeTauriBinaryResponse(origBuf).buffer, origBuf);
+  assert.equal(normalizeTauriBinaryResponse(fullView).buffer, origBuf);
+
+  // Build 10 channels across 2 runs (5 channels per run) to test shared t & >8 visibility cap
+  const tRun0 = new Float64Array([0, 1e-6, 2e-6, 3e-6]);
+  const tRun1 = new Float64Array([0, 2e-6, 4e-6]);
+  const channelsMeta = [];
+  const channelValues: Float32Array[] = [];
+  for (let r = 0; r < 2; r++) {
+    const len = r === 0 ? tRun0.length : tRun1.length;
+    for (let vIdx = 1; vIdx <= 5; vIdx++) {
+      channelsMeta.push({
+        id: `lt_r${r}_v${vIdx}`,
+        name: `V(n${vIdx}) [Run ${r + 1}]`,
+        unit: 'V',
+        runIndex: r,
+        sampleCount: len,
+      });
+      const vals = new Float32Array(len);
+      for (let k = 0; k < len; k++) vals[k] = (r + 1) * 10 + vIdx + k;
+      channelValues.push(vals);
+    }
+  }
+
+  const pkt = encodeWavebin2Packet(
+    {
+      title: 'huge_power.asc',
+      plotName: 'Transient Analysis',
+      stepCount: 2,
+      totalRunCount: 2,
+      loadedRunCount: 2,
+      truncatedChannelCount: 0,
+      maxChannelsLimit: 256,
+      runs: [
+        { runIndex: 0, pointCount: tRun0.length },
+        { runIndex: 1, pointCount: tRun1.length },
+      ],
+      channels: channelsMeta,
+    },
+    [tRun0, tRun1],
+    channelValues
+  );
+
+  const parsed = decodeNativeWaveformPacket(pkt, ['#facc15', '#38bdf8', '#34d399', '#f472b6']);
+  assert.equal(parsed.drawOrder.length, 10);
+  // Channels within the same run MUST share the exact same Float64Array timebase reference
+  assert.equal(parsed.channels['lt_r0_v1'].t, parsed.channels['lt_r0_v2'].t);
+  assert.equal(parsed.channels['lt_r0_v1'].t, parsed.channels['lt_r0_v5'].t);
+  assert.equal(parsed.channels['lt_r1_v1'].t, parsed.channels['lt_r1_v3'].t);
+  assert.notEqual(parsed.channels['lt_r0_v1'].t, parsed.channels['lt_r1_v1'].t);
+  assert.ok(Math.abs(parsed.channels['lt_r1_v3'].v[2] - 25) < 1e-4);
+
+  // Default visibility cap: when >8 channels loaded, first 6 visible and remaining hidden
+  const visibleCount = parsed.drawOrder.filter((id) => parsed.channels[id].visible).length;
+  assert.equal(visibleCount, 6);
+  assert.equal(parsed.channels[parsed.drawOrder[5]].visible, true);
+  assert.equal(parsed.channels[parsed.drawOrder[6]].visible, false);
+});
+
+test('Desktop bridge handles inspect_ltspice_raw_native, selective parse, save-as WAVEIPC1 write, fullscreen, and startup files', async () => {
+  const {
+    inspectLtspiceRawNative,
+    parseLtspiceRawFromDiskNative,
+    saveFileDesktopAware,
+    toggleAppFullscreen,
+    getAppFullscreenState,
+    takeStartupFilesNative,
+  } = await import('./desktopBridge');
+
+  const origWindow = (globalThis as Record<string, unknown>).window;
+  let fullscreenState = false;
+  let writtenFileMeta: { filePath: string; byteLen: number } | null = null;
+  let writtenText = '';
+  let lastParseArgs: Record<string, unknown> | null = null;
+
+  (globalThis as Record<string, unknown>).window = {
+    __TAURI_INTERNALS__: {
+      invoke: async (cmd: string, args?: unknown) => {
+        if (cmd === 'inspect_ltspice_raw_native') {
+          return {
+            title: 'sim.asc',
+            plotName: 'Transient Analysis',
+            isDouble: false,
+            totalPoints: 200000,
+            fileSizeBytes: 80 * 1024 * 1024,
+            runs: [{ runIndex: 0, pointCount: 200000 }],
+            variables: [
+              { varIndex: 1, name: 'V(ds)', unit: 'V', varType: 'voltage' },
+              { varIndex: 2, name: 'I(D1)', unit: 'A', varType: 'device_current' },
+            ],
+          };
+        }
+        if (cmd === 'parse_ltspice_raw_native') {
+          lastParseArgs = args as Record<string, unknown>;
+          return encodeWavebin2Packet(
+            {
+              title: 'sim.asc',
+              plotName: 'Transient Analysis',
+              stepCount: 1,
+              totalRunCount: 1,
+              loadedRunCount: 1,
+              truncatedChannelCount: 0,
+              maxChannelsLimit: 24,
+              runs: [{ runIndex: 0, pointCount: 2 }],
+              channels: [{ id: 'lt_r0_v1', name: 'V(ds)', unit: 'V', runIndex: 0, sampleCount: 2 }],
+            },
+            [new Float64Array([0, 1e-6])],
+            [new Float32Array([0, 48])]
+          );
+        }
+        if (cmd === 'pick_save_file_path') {
+          return 'C:\\Exports\\result.csv';
+        }
+        if (cmd === 'write_local_file_raw') {
+          const frameBuf = toArrayBuffer(args as Uint8Array);
+          const decoded = decodeWaveIpc1<{ filePath: string; byteLen: number }>(frameBuf);
+          writtenFileMeta = decoded.meta;
+          writtenText = new TextDecoder().decode(decoded.payload.subarray(0, decoded.meta.byteLen));
+          return decoded.meta.byteLen;
+        }
+        if (cmd === 'toggle_window_fullscreen') {
+          fullscreenState = !fullscreenState;
+          return fullscreenState;
+        }
+        if (cmd === 'is_window_fullscreen') {
+          return fullscreenState;
+        }
+        if (cmd === 'take_startup_files') {
+          return [{ path: 'C:\\Work\\boot.raw', fileName: 'boot.raw', ext: 'raw', sizeBytes: 1024 }];
+        }
+        throw new Error(`Unexpected command: ${cmd}`);
+      },
+    },
+  };
+
+  try {
+    const inspected = await inspectLtspiceRawNative('C:\\Work\\big.raw');
+    assert.equal(inspected.variables.length, 2);
+    assert.equal(inspected.totalPoints, 200000);
+
+    const parsed = await parseLtspiceRawFromDiskNative('C:\\Work\\big.raw', ['#facc15'], {
+      selectedVars: [1],
+      selectedRuns: [0],
+    });
+    assert.deepEqual(lastParseArgs, {
+      filePath: 'C:\\Work\\big.raw',
+      maxChannels: null,
+      selectedVars: [1],
+      selectedRuns: [0],
+    });
+    assert.deepEqual(parsed.drawOrder, ['lt_r0_v1']);
+
+    const saveRes = await saveFileDesktopAware('time,Vds\n0,48\n', 'result.csv', {
+      mimeType: 'text/csv',
+      filterName: 'CSV 表格',
+      extensions: ['csv'],
+    });
+    assert.equal(saveRes.saved, true);
+    assert.equal(saveRes.path, 'C:\\Exports\\result.csv');
+    assert.deepEqual(writtenFileMeta, { filePath: 'C:\\Exports\\result.csv', byteLen: 14 });
+    assert.equal(writtenText, 'time,Vds\n0,48\n');
+
+    assert.equal(await getAppFullscreenState(), false);
+    assert.equal(await toggleAppFullscreen(), true);
+    assert.equal(await getAppFullscreenState(), true);
+
+    const startupFiles = await takeStartupFilesNative();
+    assert.equal(startupFiles.length, 1);
+    assert.equal(startupFiles[0].fileName, 'boot.raw');
+  } finally {
+    if (origWindow === undefined) {
+      delete (globalThis as Record<string, unknown>).window;
+    } else {
+      (globalThis as Record<string, unknown>).window = origWindow;
+    }
+  }
+});
+
+
