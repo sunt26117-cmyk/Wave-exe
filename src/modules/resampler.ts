@@ -54,22 +54,28 @@ export function resampleUniform(
   const totalDuration = Math.max(1e-12, tEnd - tStart);
   const avgDt = totalDuration / Math.max(1, N - 1);
 
-  // Determine nominal dt from positive intervals
+  // Determine nominal dt from positive intervals using native Float64Array.sort
   let dt = options.nominalDt;
   if (!dt || dt <= 0) {
-    const posDts: number[] = [];
-    for (let i = 1; i < N; i++) {
+    const diffCount = N - 1;
+    const stride = diffCount > 65536 ? Math.max(1, Math.floor(diffCount / 16384)) : 1;
+    const cap = stride === 1 ? diffCount : Math.ceil(diffCount / stride) + 1;
+    const posDts = new Float64Array(cap);
+    let posLen = 0;
+    for (let i = 1; i < N; i += stride) {
       const d = t[i] - t[i - 1];
-      if (d > 0 && isFinite(d)) posDts.push(d);
+      if (d > 0 && isFinite(d) && posLen < cap) {
+        posDts[posLen++] = d;
+      }
     }
-    posDts.sort((a, b) => a - b);
-    const mid = Math.floor(posDts.length / 2);
-    dt =
-      posDts.length === 0
-        ? 0
-        : posDts.length % 2 === 0
-        ? (posDts[mid - 1] + posDts[mid]) / 2
-        : posDts[mid];
+    if (posLen > 0) {
+      const view = posDts.subarray(0, posLen);
+      view.sort();
+      const mid = posLen >> 1;
+      dt = posLen % 2 === 0 ? (view[mid - 1] + view[mid]) * 0.5 : view[mid];
+    } else {
+      dt = 0;
+    }
     if (dt <= 0) dt = avgDt;
     if (dt <= 0) dt = 1e-3;
 

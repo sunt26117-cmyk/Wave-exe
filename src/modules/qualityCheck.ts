@@ -44,53 +44,64 @@ export function analyzeSamplingQuality(
     };
   }
 
-  const dtArray = new Float64Array(N - 1);
+  const diffCount = N - 1;
+  const EXACT_MEDIAN_LIMIT = 65536;
+  const SAMPLE_TARGET = 16384;
+  const MAX_STORED_GAP_INDICES = 4096;
+
   let minDt = Infinity;
   let maxDt = -Infinity;
   let sumDt = 0;
   let duplicateTimeCount = 0;
   let nonMonotonicCount = 0;
+  let sampleBufLen = 0;
+
+  // Use native Float64Array.sort() (C++ introsort, zero GC) instead of boxed number[].sort()
+  const sampleStride = diffCount > EXACT_MEDIAN_LIMIT ? Math.max(1, Math.floor(diffCount / SAMPLE_TARGET)) : 1;
+  const sampleCap = sampleStride === 1 ? diffCount : Math.ceil(diffCount / sampleStride) + 1;
+  const sampleBuf = new Float64Array(sampleCap);
 
   for (let i = 1; i < N; i++) {
     const dt = timeArray[i] - timeArray[i - 1];
-    dtArray[i - 1] = dt;
-    if (dt === 0) duplicateTimeCount++;
-    else if (dt < 0 || !isFinite(dt)) nonMonotonicCount++;
+    if (dt === 0) {
+      duplicateTimeCount++;
+    } else if (dt < 0 || !isFinite(dt)) {
+      nonMonotonicCount++;
+    } else if (sampleStride === 1 || (i - 1) % sampleStride === 0) {
+      if (sampleBufLen < sampleCap) {
+        sampleBuf[sampleBufLen++] = dt;
+      }
+    }
     if (dt < minDt) minDt = dt;
     if (dt > maxDt) maxDt = dt;
     sumDt += dt;
   }
 
-  const meanDt = sumDt / (N - 1);
+  const meanDt = sumDt / diffCount;
 
-  // Compute robust median(dt) across positive intervals (ignoring duplicate timestamps)
-  const positiveDts: number[] = [];
-  for (let i = 0; i < dtArray.length; i++) {
-    if (dtArray[i] > 0 && isFinite(dtArray[i])) {
-      positiveDts.push(dtArray[i]);
-    }
+  // Compute robust median(dt) across positive intervals using native typed-array sort
+  let medianDt = 0;
+  if (sampleBufLen > 0) {
+    const view = sampleBuf.subarray(0, sampleBufLen);
+    view.sort();
+    const mid = sampleBufLen >> 1;
+    medianDt =
+      sampleBufLen % 2 === 0 ? (view[mid - 1] + view[mid]) * 0.5 : view[mid];
   }
-  positiveDts.sort((a, b) => a - b);
-  const mid = Math.floor(positiveDts.length / 2);
-  const medianDt =
-    positiveDts.length === 0
-      ? 0
-      : positiveDts.length % 2 === 0
-      ? (positiveDts[mid - 1] + positiveDts[mid]) / 2
-      : positiveDts[mid];
 
   // Avoid division by zero
   const safeMedian = medianDt > 0 ? medianDt : (meanDt > 0 ? meanDt : 1e-6);
 
-  // Calculate Jitter and Detect Gaps
+  // Calculate Jitter and Detect Gaps in a streaming pass (zero full dtArray allocation)
   let sumSqJitter = 0;
   let maxJitter = 0;
   let droppedSamples = 0;
+  let gapCount = 0;
   const gapThreshold = safeMedian * 2.5; // Gap identified when dt > 2.5 * medianDt
   const gapIndices: number[] = [];
 
-  for (let i = 0; i < dtArray.length; i++) {
-    const dt = dtArray[i];
+  for (let i = 1; i < N; i++) {
+    const dt = timeArray[i] - timeArray[i - 1];
     const diff = Math.abs(dt - safeMedian);
     sumSqJitter += diff * diff;
     if (diff > maxJitter) {
@@ -98,14 +109,17 @@ export function analyzeSamplingQuality(
     }
 
     if (dt > gapThreshold) {
-      gapIndices.push(i + 1); // Index in timeArray where gap occurs
+      gapCount++;
+      if (gapIndices.length < MAX_STORED_GAP_INDICES) {
+        gapIndices.push(i); // Index in timeArray where gap occurs
+      }
       // Estimate dropped points in the gap interval
       const estimatedLost = Math.max(0, Math.round(dt / safeMedian) - 1);
       droppedSamples += estimatedLost;
     }
   }
 
-  const rmsJitter = Math.sqrt(sumSqJitter / dtArray.length);
+  const rmsJitter = Math.sqrt(sumSqJitter / diffCount);
   const jitterRmsPercent = (rmsJitter / safeMedian) * 100;
   const jitterMaxPercent = (maxJitter / safeMedian) * 100;
 
@@ -113,7 +127,7 @@ export function analyzeSamplingQuality(
   let qualityStatus: TimeQualityStatus = 'uniform';
   let isUniform = true;
 
-  if (gapIndices.length > 0 || jitterMaxPercent >= 25 || invalidCount > 0 || nonMonotonicCount > 0) {
+  if (gapCount > 0 || jitterMaxPercent >= 25 || invalidCount > 0 || nonMonotonicCount > 0) {
     qualityStatus = 'severe-jitter';
     isUniform = false;
   } else if (jitterMaxPercent >= 1.0 || duplicateTimeCount > 0) {
@@ -145,7 +159,7 @@ export function analyzeSamplingQuality(
     nonMonotonicCount,
     sampleRate,
     qualityStatus,
-    gapCount: gapIndices.length,
+    gapCount,
     gapIndices,
   };
 }
