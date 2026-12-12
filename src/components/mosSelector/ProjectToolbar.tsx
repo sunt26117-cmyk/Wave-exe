@@ -24,6 +24,7 @@ interface ProjectToolbarProps {
   onOpenParsedProject: (project: MosfetWccaProject) => void;
   onDeleteLocalProject: (id: string) => void;
   onNewProject: () => void;
+  onNotify?: (msg: string, tone?: 'info' | 'warn') => void;
 }
 
 function fmtShortTime(iso: string | null): string {
@@ -46,6 +47,7 @@ export function ProjectToolbar({
   onOpenParsedProject,
   onDeleteLocalProject,
   onNewProject,
+  onNotify,
 }: ProjectToolbarProps) {
   const [modalOpen, setModalOpen] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -258,7 +260,18 @@ export function ProjectToolbar({
                         </button>
                         <button
                           type="button"
-                          onClick={() => downloadProjectFile(p)}
+                          onClick={async () => {
+                            try {
+                              const res = await downloadProjectFile(p);
+                              if (res.canceled) return;
+                              if (res.saved) {
+                                onNotify?.(`已导出工程文件：${res.path || res.fileName}`, 'info');
+                              }
+                            } catch (err) {
+                              const msg = err instanceof Error ? err.message : String(err);
+                              onNotify?.(`导出工程文件失败：${msg}`, 'warn');
+                            }
+                          }}
                           aria-label={`导出 ${p.projectMeta.name}`}
                           title="导出为 .mosproj.json 文件"
                           className="p-1.5 rounded-md border border-line bg-elevated hover:bg-hover text-fg-secondary cursor-pointer"

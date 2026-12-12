@@ -5,6 +5,7 @@ import { AI_EXTRACTION_PROMPT, DEFAULT_DEVICES } from '../../modules/mosSelector
 import { isNum, resolveMosParams } from '../../modules/mosSelector/wccaEngine';
 import { collectMissingDeviceFields, parseImportedMosJson } from '../../modules/mosSelector/jsonImport';
 import { SourceText } from './StatusText';
+import { saveFileDesktopAware } from '../../modules/desktopBridge';
 
 interface LibraryTabProps {
   devices: MosfetDevice[];
@@ -16,6 +17,7 @@ interface LibraryTabProps {
   onAddDevice: (device: MosfetDevice) => void;
   onDeleteDevice: (idx: number) => void;
   onResetLibrary: () => void;
+  onNotify?: (msg: string, tone?: 'info' | 'warn') => void;
 }
 
 type TripletPath =
@@ -46,6 +48,7 @@ export function LibraryTab({
   onAddDevice,
   onDeleteDevice,
   onResetLibrary,
+  onNotify,
 }: LibraryTabProps) {
   const [jsonInput, setJsonInput] = useState('');
   const [importFeedback, setImportFeedback] = useState<{
@@ -116,17 +119,24 @@ export function LibraryTab({
     reader.readAsText(file, 'utf-8');
   };
 
-  const handleExportLibrary = () => {
+  const handleExportLibrary = async () => {
     const d = new Date();
     const stamp = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
     const fname = `MOSFET_12V_Library_${stamp}.json`;
-    void import('../../modules/desktopBridge').then(({ saveFileDesktopAware }) =>
-      saveFileDesktopAware(JSON.stringify(devices, null, 2), fname, {
+    try {
+      const res = await saveFileDesktopAware(JSON.stringify(devices, null, 2), fname, {
         mimeType: 'application/json;charset=utf-8',
         filterName: 'MOSFET 器件库 JSON',
         extensions: ['json'],
-      })
-    );
+      });
+      if (res.canceled) return;
+      if (res.saved) {
+        onNotify?.(`已导出器件库 JSON：${res.path || res.fileName}`, 'info');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      onNotify?.(`导出器件库失败：${msg}`, 'warn');
+    }
   };
 
   const handleCloneActive = () => {

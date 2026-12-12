@@ -485,6 +485,8 @@ function inferSaveFilterFromName(fileName: string): { filterName: string; extens
       return { filterName: 'SVG 矢量图', extensions: ['svg'] };
     case 'csv':
       return { filterName: 'CSV 表格文件', extensions: ['csv'] };
+    case 'xlsx':
+      return { filterName: 'Excel 工作簿', extensions: ['xlsx'] };
     case 'json':
       return { filterName: 'JSON 数据文件', extensions: ['json'] };
     case 'graphx':
@@ -503,16 +505,37 @@ function inferSaveFilterFromName(fileName: string): { filterName: string; extens
   }
 }
 
+export interface SaveFileResult {
+  saved: boolean;
+  canceled?: boolean;
+  path?: string;
+  fileName: string;
+}
+
+function triggerBrowserAnchorDownload(href: string, downloadName: string): void {
+  const link = document.createElement('a');
+  link.download = downloadName;
+  link.href = href;
+  link.rel = 'noopener';
+  link.style.display = 'none';
+  document.body.appendChild(link);
+  try {
+    link.click();
+  } finally {
+    document.body.removeChild(link);
+  }
+}
+
 /**
  * Desktop-aware file saver:
  * - In Tauri Windows EXE: opens a native OS Save-As dialog and writes raw bytes directly via Rust IPC.
- * - In Web / Standalone HTML: triggers a standard Blob download with guaranteed URL cleanup.
+ * - In Web / Standalone HTML: triggers a standard Blob download with DOM-attached anchor & guaranteed URL cleanup.
  */
 export async function saveFileDesktopAware(
   content: Blob | Uint8Array | string,
   defaultFileName: string,
   opts?: { filterName?: string; extensions?: string[]; mimeType?: string }
-): Promise<{ saved: boolean; canceled?: boolean; path?: string; fileName: string }> {
+): Promise<SaveFileResult> {
   if (isTauriDesktop()) {
     const inferred = inferSaveFilterFromName(defaultFileName);
     const chosenPath = await invokeTauri<string | null>('pick_save_file_path', {
@@ -548,11 +571,8 @@ export async function saveFileDesktopAware(
     blob = new Blob([copy.buffer], { type: opts?.mimeType || 'application/octet-stream' });
   }
   const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.download = defaultFileName;
-  link.href = url;
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(url), 2500);
+  triggerBrowserAnchorDownload(url, defaultFileName);
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
   return { saved: true, fileName: defaultFileName };
 }
 
@@ -563,7 +583,7 @@ export async function saveDataUrlDesktopAware(
   dataUrl: string,
   defaultFileName: string,
   opts?: { filterName?: string; extensions?: string[] }
-): Promise<{ saved: boolean; canceled?: boolean; path?: string; fileName: string }> {
+): Promise<SaveFileResult> {
   if (isTauriDesktop()) {
     const commaIdx = dataUrl.indexOf(',');
     if (commaIdx < 0) {
@@ -577,10 +597,7 @@ export async function saveDataUrlDesktopAware(
     }
     return saveFileDesktopAware(bytes, defaultFileName, opts);
   }
-  const link = document.createElement('a');
-  link.download = defaultFileName;
-  link.href = dataUrl;
-  link.click();
+  triggerBrowserAnchorDownload(dataUrl, defaultFileName);
   return { saved: true, fileName: defaultFileName };
 }
 

@@ -389,7 +389,7 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
     setCommittedCompareIndices(allIdx);
   };
 
-  const handleSaveProject = (downloadFile: boolean) => {
+  const handleSaveProject = async (downloadFile: boolean) => {
     const payload = buildProjectPayload({
       name: projectName,
       config: cfg,
@@ -403,8 +403,19 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
     setLastSavedAt(payload.projectMeta.updatedAt);
     setSavedProjects((prev) => upsertLocalProject(prev, payload));
     if (downloadFile) {
-      const fname = downloadProjectFile(payload);
-      onNotify(`已保存工程并导出 ${fname}`, 'info');
+      try {
+        const res = await downloadProjectFile(payload);
+        if (res.canceled) {
+          onNotify(`已保存到本地列表（已取消另存为文件）`, 'info');
+          return;
+        }
+        if (res.saved) {
+          onNotify(`已保存工程并导出：${res.path || res.fileName}`, 'info');
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        onNotify(`工程已存至本地列表，但导出文件失败：${msg}`, 'warn');
+      }
     } else {
       onNotify(`已保存工程「${payload.projectMeta.name}」到本地列表`, 'info');
     }
@@ -461,33 +472,49 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
     onNotify('已新建默认车载 12V 选型工程', 'info');
   };
 
-  const handleExportMultiPiExcel = () => {
-    const fname = exportMultiMosSweepToXlsx(projectName, devices, committedCfg, dualSweep);
-    onNotify(`已导出多管 25°C/125°C P-I 对比 Excel：${fname}`, 'info');
+  const handleExportMultiPiExcel = async () => {
+    try {
+      const res = await exportMultiMosSweepToXlsx(projectName, devices, committedCfg, dualSweep);
+      if (res.canceled) return;
+      if (res.saved) {
+        onNotify(`已导出多管 25°C/125°C P-I 曲线表：${res.path || res.fileName}`, 'info');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      onNotify(`导出多管 P-I 曲线表失败：${msg}`, 'warn');
+    }
   };
 
-  const handleExportExcel = (currentsOverride?: number[], seriesOverride?: SweepSeries[]) => {
-    const validCompare = committedCompareIndices.filter((i) => i >= 0 && i < devices.length);
-    const targetIndices = validCompare.length > 0 ? validCompare : [safeActiveIdx];
-    const sweepData =
-      currentsOverride && seriesOverride
-        ? { currents: currentsOverride, series: seriesOverride }
-        : runSweepForDevices(
-            devices,
-            targetIndices,
-            committedCfg,
-            committedSweepRange.start,
-            committedSweepRange.end,
-            committedSweepRange.step,
-          );
-    const fname = exportWccaReportToXlsx(
-      devices,
-      safeActiveIdx,
-      committedCfg,
-      sweepData.currents,
-      sweepData.series,
-    );
-    onNotify(`已导出 7-Sheet WCCA Excel：${fname}`, 'info');
+  const handleExportExcel = async (currentsOverride?: number[], seriesOverride?: SweepSeries[]) => {
+    try {
+      const validCompare = committedCompareIndices.filter((i) => i >= 0 && i < devices.length);
+      const targetIndices = validCompare.length > 0 ? validCompare : [safeActiveIdx];
+      const sweepData =
+        currentsOverride && seriesOverride
+          ? { currents: currentsOverride, series: seriesOverride }
+          : runSweepForDevices(
+              devices,
+              targetIndices,
+              committedCfg,
+              committedSweepRange.start,
+              committedSweepRange.end,
+              committedSweepRange.step,
+            );
+      const res = await exportWccaReportToXlsx(
+        devices,
+        safeActiveIdx,
+        committedCfg,
+        sweepData.currents,
+        sweepData.series,
+      );
+      if (res.canceled) return;
+      if (res.saved) {
+        onNotify(`已导出 WCCA 选型报告：${res.path || res.fileName}`, 'info');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      onNotify(`导出 WCCA 选型报告失败：${msg}`, 'warn');
+    }
   };
 
   const handlePushWavePacket = (packet: WavePacket): boolean => {
@@ -515,7 +542,7 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
           <span className="text-xs font-semibold tracking-wide text-fg whitespace-nowrap shrink-0">
             MOSFET 车载 12V WCCA 选型台
           </span>
-          <div className="flex items-center wvp-seg-track rounded-sm p-0.5 text-[11px] font-medium overflow-x-auto">
+          <div className="flex items-center gap-0.5 wvp-seg-track rounded-sm p-0.5 text-[11px] font-medium overflow-x-auto">
             {navItems.map((item) => {
               const active = activeTab === item.id;
               return (
@@ -524,7 +551,7 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
                   type="button"
                   aria-pressed={active}
                   onClick={() => setActiveTab(item.id)}
-                  className="wvp-seg-btn px-2.5 py-1 rounded-xs whitespace-nowrap shrink-0 cursor-pointer"
+                  className="wvp-seg-btn wvp-seg-primary px-3 py-1 rounded-xs whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   {item.label}
                 </button>
@@ -537,10 +564,11 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
           <button
             type="button"
             onClick={() => handleExportExcel()}
+            title="导出完整 WCCA 选型报告 (.xlsx，含 7 张明细表：多管对比 / 工况边界 / 电流扫描 / 损耗分项 / 桥臂直通校验 / 多管扫描对比 / 公式校核)"
             className="wvp-btn-primary inline-flex items-center gap-1.5 px-3 py-1.5 rounded-sm text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>导出 7-Sheet Excel</span>
+            <span>导出 WCCA 选型报告</span>
           </button>
         </div>
       </div>
@@ -556,6 +584,7 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
           onOpenParsedProject={handleOpenParsedProject}
           onDeleteLocalProject={handleDeleteLocalProject}
           onNewProject={handleNewProject}
+          onNotify={onNotify}
         />
 
         {activeTab === 'library' ? (
@@ -569,6 +598,7 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
             onAddDevice={handleAddDevice}
             onDeleteDevice={handleDeleteDevice}
             onResetLibrary={handleResetLibrary}
+            onNotify={onNotify}
           />
         ) : (
           <div className="flex flex-col lg:flex-row gap-4 items-start">
@@ -632,7 +662,6 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
                   onChangeDraftSweepRange={setSweepRange}
                   onToggleCompare={handleToggleCompare}
                   onRunCompute={handleRunCompute}
-                  onExportExcel={handleExportExcel}
                 />
               )}
             </div>

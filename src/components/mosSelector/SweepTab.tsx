@@ -1,6 +1,6 @@
 import { usesRl } from '../../modules/mosSelector/physics/steadyRl';
 import { useMemo, useState } from 'react';
-import { Download, Play } from 'lucide-react';
+import { Play } from 'lucide-react';
 import type { MosfetDevice, OperatingConfig, SweepSeries } from '../../modules/mosSelector/types';
 import { evaluateDevice, findCrossoverCurrent, runSweepForDevices } from '../../modules/mosSelector/wccaEngine';
 import { fmtNum } from './StatusText';
@@ -17,7 +17,6 @@ interface SweepTabProps {
   onChangeDraftSweepRange: (range: { start: number; end: number; step: number }) => void;
   onToggleCompare: (idx: number) => void;
   onRunCompute: () => void;
-  onExportExcel: (currents: number[], series: SweepSeries[]) => void;
 }
 
 const PALETTE = ['#dc2626', '#1d4ed8', '#15803d', '#9333ea', '#d97706', '#0891b2'];
@@ -43,7 +42,6 @@ export function SweepTab({
   onChangeDraftSweepRange,
   onToggleCompare,
   onRunCompute,
-  onExportExcel,
 }: SweepTabProps) {
   const [chartMode, setChartMode] = useState<ChartMode>('both');
   const [channel, setChannel] = useState<SweepChannel>('max');
@@ -301,15 +299,6 @@ export function SweepTab({
                 </button>
               ))}
             </div>
-
-            <button
-              type="button"
-              onClick={() => onExportExcel(currents, series)}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-medium transition-colors whitespace-nowrap cursor-pointer"
-            >
-              <Download className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>导出 7-Sheet Excel</span>
-            </button>
           </div>
         </div>
 

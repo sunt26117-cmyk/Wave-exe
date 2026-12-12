@@ -8,6 +8,7 @@ import type {
 } from './types';
 import { evaluateDevice } from './wccaEngine';
 import { sanitizeProjectFilename } from './projectFile';
+import { saveFileDesktopAware, type SaveFileResult } from '../desktopBridge';
 
 type CellInput = string | number | null | undefined | { v: string | number | null | undefined; s?: number };
 
@@ -573,22 +574,20 @@ export function exportWccaReportToXlsx(
   cfg: OperatingConfig,
   currents: number[],
   multiSeries: SweepSeries[],
-): string {
+): Promise<SaveFileResult> {
   const sheets = buildWccaReportSheets(devices, activeIdx, cfg, currents, multiSeries);
   const bytes = buildXlsxBytes(sheets);
   const activeMos = devices[activeIdx] || devices[0];
   const d = new Date();
   const stamp = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
-  const fname = `WCCA_12V_${activeMos.meta.part_number}_${cfg.topology}_${cfg.fswKhz}kHz_${stamp}.xlsx`;
+  const safePart = sanitizeProjectFilename(activeMos.meta.part_number || 'MOS');
+  const fname = `WCCA_12V_${safePart}_${cfg.topology}_${cfg.fswKhz}kHz_${stamp}.xlsx`;
 
-  void import('../desktopBridge').then(({ saveFileDesktopAware }) =>
-    saveFileDesktopAware(bytes, fname, {
-      mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-      filterName: 'Excel 工作簿',
-      extensions: ['xlsx'],
-    })
-  );
-  return fname;
+  return saveFileDesktopAware(bytes, fname, {
+    mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    filterName: 'Excel 工作簿',
+    extensions: ['xlsx'],
+  });
 }
 
 /**
@@ -749,7 +748,7 @@ export function exportMultiMosSweepToXlsx(
   devices: MosfetDevice[],
   cfg: OperatingConfig,
   dualSweep: DualTempSweepResult,
-): string {
+): Promise<SaveFileResult> {
   const sheets = buildMultiMosSweepSheets(projectName, devices, cfg, dualSweep);
   const bytes = buildXlsxBytes(sheets);
   const d = new Date();
@@ -757,13 +756,10 @@ export function exportMultiMosSweepToXlsx(
   const base = sanitizeProjectFilename(projectName || 'MOS_12V_WCCA');
   const fname = `${base}_多管PI功率电流_25C_125C_${stamp}.xlsx`;
 
-  void import('../desktopBridge').then(({ saveFileDesktopAware }) =>
-    saveFileDesktopAware(bytes, fname, {
-      mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-      filterName: 'Excel 工作簿',
-      extensions: ['xlsx'],
-    })
-  );
-  return fname;
+  return saveFileDesktopAware(bytes, fname, {
+    mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    filterName: 'Excel 工作簿',
+    extensions: ['xlsx'],
+  });
 }
 

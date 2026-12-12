@@ -6,6 +6,7 @@ import type {
   SavedLocalProjectEntry,
 } from './types';
 import { normalizeOperatingConfig } from './presets';
+import { saveFileDesktopAware, type SaveFileResult } from '../desktopBridge';
 
 export const PROJECT_FORMAT_ID = 'mosfet-12v-wcca-project' as const;
 export const PROJECT_VERSION = '1.0.0' as const;
@@ -164,19 +165,16 @@ export function parseProjectJson(rawText: string): {
   return { project, error: null };
 }
 
-export function downloadProjectFile(project: MosfetWccaProject): string {
+export function downloadProjectFile(project: MosfetWccaProject): Promise<SaveFileResult> {
   const json = serializeProjectJson(project);
   const baseName = sanitizeProjectFilename(project.projectMeta.name);
   const filename = `${baseName}.mosproj.json`;
 
-  void import('../desktopBridge').then(({ saveFileDesktopAware }) =>
-    saveFileDesktopAware(json, filename, {
-      mimeType: 'application/json;charset=utf-8',
-      filterName: 'MOSFET WCCA 工程文件',
-      extensions: ['json'],
-    })
-  );
-  return filename;
+  return saveFileDesktopAware(json, filename, {
+    mimeType: 'application/json;charset=utf-8',
+    filterName: 'MOSFET WCCA 工程文件',
+    extensions: ['json'],
+  });
 }
 
 export function loadLocalProjects(): SavedLocalProjectEntry[] {
