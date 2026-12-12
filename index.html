@@ -2237,7 +2237,10 @@
               </div>
               <span id="thermGlobalMapSummary" class="font-mono text-[10px] text-fg-muted truncate">未加载示波器波形 · 可点击顶部“载入热阻+开关演示数据”或切至 4. 单桥臂功耗</span>
             </div>
-            <button id="thermGlobalMapToggleBtn" type="button" aria-expanded="false" class="px-1.5 py-0.5 rounded-xs border border-line bg-panel hover:bg-hover text-[10px] font-mono text-fg-secondary whitespace-nowrap shrink-0 cursor-pointer">展开映射 ▾</button>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <button id="thermGlobalMapAutoBtn" type="button" title="按通道名称与物理单位一键自动匹配高低边及公共通道" class="px-2 py-0.5 rounded-xs border border-accent/50 bg-accent/12 hover:bg-accent/22 text-[10px] font-mono font-medium text-accent whitespace-nowrap shrink-0 cursor-pointer transition-colors">一键映射</button>
+              <button id="thermGlobalMapToggleBtn" type="button" aria-expanded="false" class="px-1.5 py-0.5 rounded-xs border border-line bg-panel hover:bg-hover text-[10px] font-mono text-fg-secondary whitespace-nowrap shrink-0 cursor-pointer">展开映射 ▾</button>
+            </div>
           </div>
           <div id="thermGlobalMapSelectsRow" class="hidden space-y-1.5 pt-1.5 mt-1.5 border-t border-line">
             <div class="flex flex-wrap items-center gap-x-3 gap-y-1.5">

@@ -1263,6 +1263,94 @@ export class ThermalWorkbenchController {
     bar?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   }
 
+  private autoMapGlobalChannels(): void {
+    const tab = this.app.getActiveTab();
+    if (!tab) {
+      this.app.showToast('请先在示波器中加载波形后再执行一键映射。', 'warn');
+      return;
+    }
+    const chs = getStepFilteredChannels(tab);
+    if (chs.length === 0) {
+      this.app.showToast('当前示波器标签页暂无可用波形通道。', 'warn');
+      return;
+    }
+
+    // Refresh <select> option lists first in case waveforms were added/renamed since panel opened
+    for (const spec of ThermalWorkbenchController.GLOBAL_MAP_SPECS) {
+      const globalEl = document.getElementById(spec.selectId) as HTMLSelectElement | null;
+      if (!globalEl) continue;
+      const eligible = filterChannelsByPhysicalUnit(chs, spec.unit);
+      globalEl.innerHTML = '';
+      const unsetOpt = document.createElement('option');
+      unsetOpt.value = '';
+      unsetOpt.text = eligible.length > 0 ? '-- 未映射 --' : `-- 无${UNIT_KIND_LABEL_ZH[spec.unit]}通道 --`;
+      globalEl.appendChild(unsetOpt);
+      eligible.forEach((ch) => {
+        const opt = document.createElement('option');
+        opt.value = ch.id;
+        opt.text = scopeChannelLabel(ch);
+        globalEl.appendChild(opt);
+      });
+    }
+
+    const matched = autoMatchGlobalChannelMap(chs);
+    const curTopo = this.globalChannelMap.topology;
+    const hasHigh = Boolean(matched.vhgs || matched.vhds || matched.ihds);
+    const hasLow = Boolean(matched.vlgs || matched.vlds || matched.ilds);
+
+    // Keep user's selected topology whenever that side has matches; otherwise adopt detected topology
+    if (curTopo === 'low_side' && hasLow) {
+      matched.topology = 'low_side';
+    } else if (curTopo === 'high_side' && hasHigh) {
+      matched.topology = 'high_side';
+    } else if (curTopo === 'half_bridge' && (hasHigh || hasLow)) {
+      matched.topology = 'half_bridge';
+    } else if (!hasHigh && !hasLow) {
+      matched.topology = curTopo;
+    }
+
+    this.globalChannelMap = matched;
+    if (matched.topology === 'low_side') {
+      this.tabInspectSide = { loss: 'low', soa: 'low', dpt: 'low' };
+    } else if (matched.topology === 'high_side') {
+      this.tabInspectSide = { loss: 'high', soa: 'high', dpt: 'high' };
+    }
+
+    this.syncGlobalSelectElementsFromState();
+    this.onGlobalMapChanged();
+
+    const roleLabelMap: Array<[keyof Omit<GlobalChannelMapState, 'topology'>, string]> = [
+      ['vhgs', 'VHgs'],
+      ['vhds', 'VHds'],
+      ['ihds', 'IHds'],
+      ['vlgs', 'VLgs'],
+      ['vlds', 'VLds'],
+      ['ilds', 'ILds'],
+      ['vbus', 'Vbus'],
+      ['iload', 'Iload'],
+      ['ia', 'IA'],
+      ['ib', 'Ib'],
+      ['ic', 'Ic'],
+      ['hall1', 'Hall1'],
+      ['hall2', 'Hall2'],
+      ['hall3', 'Hall3'],
+      ['rotor_angle', 'θe'],
+      ['temp', 'T'],
+      ['power', 'P'],
+    ];
+    const matchedLabels = roleLabelMap
+      .filter(([role]) => Boolean(this.globalChannelMap[role]))
+      .map(([, label]) => label);
+
+    if (matchedLabels.length > 0) {
+      const preview = matchedLabels.length > 8 ? `${matchedLabels.slice(0, 8).join(' / ')} 等` : matchedLabels.join(' / ');
+      this.app.showToast(`一键映射完成：已匹配 ${matchedLabels.length} 个通道（${preview}）`, 'info');
+    } else {
+      this.openGlobalMapDrawer();
+      this.app.showToast('未识别到标准命名通道（如 Vgs / Vds / Ids / Vbus / IA），请展开手动选择。', 'warn');
+    }
+  }
+
   private onGlobalMapChanged(opts?: {
     preserveCache?: boolean;
     carryDirtyTabs?: Set<WorkbenchTabKey>;
@@ -1400,16 +1488,33 @@ export class ThermalWorkbenchController {
     // Resolve global channel map: remap valid mapping to active step on same tab; otherwise restore saved or auto-match
     if (sameTab) {
       const validIds = new Set(chs.map((c) => c.id));
+      let hasAnyMapped = false;
       for (const spec of ThermalWorkbenchController.GLOBAL_MAP_SPECS) {
         const cur = this.globalChannelMap[spec.role];
         if (!cur) continue;
-        if (validIds.has(cur)) continue;
+        if (validIds.has(cur)) {
+          hasAnyMapped = true;
+          continue;
+        }
         const remapped = remapChannelIdForStep(tab, cur, { fallbackToFirst: false });
         if (remapped && validIds.has(remapped)) {
           this.globalChannelMap[spec.role] = remapped;
+          hasAnyMapped = true;
         } else {
           this.globalChannelMap[spec.role] = '';
         }
+      }
+      // If waveforms were added to an initially unmapped tab, auto-match while preserving current topology when possible
+      if (!hasAnyMapped && chs.length > 0) {
+        const curTopo = this.globalChannelMap.topology;
+        const fresh = autoMatchGlobalChannelMap(chs);
+        const hasHigh = Boolean(fresh.vhgs || fresh.vhds || fresh.ihds);
+        const hasLow = Boolean(fresh.vlgs || fresh.vlds || fresh.ilds);
+        if (curTopo === 'low_side' && hasLow) fresh.topology = 'low_side';
+        else if (curTopo === 'high_side' && hasHigh) fresh.topology = 'high_side';
+        else if (curTopo === 'half_bridge' && (hasHigh || hasLow)) fresh.topology = 'half_bridge';
+        else if (!hasHigh && !hasLow) fresh.topology = curTopo;
+        this.globalChannelMap = fresh;
       }
     } else {
       const saved = this.loadSavedGlobalMapForTab(tab);
@@ -2180,6 +2285,9 @@ export class ThermalWorkbenchController {
       if (this.quickMeasOverrides.curr) this.syncQuickMeasButtonUI('curr');
     });
     window.addEventListener('resize', () => this.syncDockHint());
+    document.getElementById('thermGlobalMapAutoBtn')?.addEventListener('click', () => {
+      this.autoMapGlobalChannels();
+    });
     document.getElementById('thermGlobalMapToggleBtn')?.addEventListener('click', () => {
       const row = document.getElementById('thermGlobalMapSelectsRow');
       const btn = document.getElementById('thermGlobalMapToggleBtn');
