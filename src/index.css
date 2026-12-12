@@ -4,6 +4,7 @@
 @source not "../waveform-viewer-pro.html";
 @source not "../src-tauri";
 @source not "../release-windows-portable";
+@source not "../dist-patch";
 
 @custom-variant dark (&:where(.dark, .dark *));
 
@@ -217,7 +218,8 @@ html[data-theme="midnight"] {
 }
 
 /* Workspace contextual visibility (preserves all DOM IDs & listeners) */
-body[data-workspace="focDyno"] .scope-only {
+body[data-workspace="focDyno"] .scope-only,
+body[data-workspace="mosSelector"] .scope-only {
   display: none !important;
 }
 

@@ -820,4 +820,103 @@ test('Desktop bridge handles inspect_ltspice_raw_native, selective parse, save-a
   }
 });
 
+test('Desktop frontend patch IPC helpers and anti-AV Windows build config are properly wired', async () => {
+  const {
+    getDesktopPatchStatusNative,
+    installFrontendPatchNative,
+    removeFrontendPatchNative,
+  } = await import('./desktopBridge');
+
+  const origWindow = (globalThis as Record<string, unknown>).window;
+  let activeSource: 'builtin' | 'patch-html' = 'builtin';
+
+  (globalThis as Record<string, unknown>).window = {
+    __TAURI_INTERNALS__: {
+      invoke: async (cmd: string) => {
+        if (cmd === 'get_desktop_patch_status') {
+          return {
+            coreApiVersion: 1,
+            activeSource,
+            patchVersion: activeSource === 'patch-html' ? '1.0.0+patch.test' : null,
+            patchPath: activeSource === 'patch-html' ? 'C:\\App\\wave-patch.html' : null,
+            fallbackReason: null,
+            safeMode: false,
+            exeDir: 'C:\\App',
+          };
+        }
+        if (cmd === 'install_frontend_patch_dialog') {
+          activeSource = 'patch-html';
+          return {
+            coreApiVersion: 1,
+            activeSource,
+            patchVersion: '1.0.0+patch.test',
+            patchPath: 'C:\\App\\wave-patch.html',
+            fallbackReason: null,
+            safeMode: false,
+            exeDir: 'C:\\App',
+          };
+        }
+        if (cmd === 'remove_frontend_patch') {
+          activeSource = 'builtin';
+          return {
+            coreApiVersion: 1,
+            activeSource,
+            patchVersion: null,
+            patchPath: null,
+            fallbackReason: null,
+            safeMode: false,
+            exeDir: 'C:\\App',
+          };
+        }
+        throw new Error(`Unexpected command: ${cmd}`);
+      },
+    },
+  };
+
+  try {
+    const s0 = await getDesktopPatchStatusNative();
+    assert.equal(s0?.activeSource, 'builtin');
+    assert.equal(s0?.coreApiVersion, 1);
+
+    const s1 = await installFrontendPatchNative();
+    assert.equal(s1?.activeSource, 'patch-html');
+    assert.equal(s1?.patchVersion, '1.0.0+patch.test');
+
+    const s2 = await removeFrontendPatchNative();
+    assert.equal(s2?.activeSource, 'builtin');
+  } finally {
+    if (origWindow === undefined) {
+      delete (globalThis as Record<string, unknown>).window;
+    } else {
+      (globalThis as Record<string, unknown>).window = origWindow;
+    }
+  }
+
+  // Verify free AV false-positive reduction configs & wavepatch capabilities
+  const cargoToml = fs.readFileSync(
+    path.resolve(import.meta.dirname, '..', '..', 'src-tauri', 'Cargo.toml'),
+    'utf8'
+  );
+  assert.ok(cargoToml.includes('strip = false'), 'Release profile should disable strip to reduce AV false positives');
+  assert.ok(!cargoToml.includes('panic = "abort"'), 'Release profile should avoid panic=abort to keep standard unwind tables');
+
+  const manifestXml = fs.readFileSync(
+    path.resolve(import.meta.dirname, '..', '..', 'src-tauri', 'app.manifest'),
+    'utf8'
+  );
+  assert.ok(manifestXml.includes('asInvoker'));
+  assert.ok(manifestXml.includes('PerMonitorV2'));
+
+  const capConf = JSON.parse(
+    fs.readFileSync(
+      path.resolve(import.meta.dirname, '..', '..', 'src-tauri', 'capabilities', 'default.json'),
+      'utf8'
+    )
+  );
+  assert.equal(capConf.local, true);
+  assert.ok(capConf.remote.urls.includes('http://wavepatch.localhost/*'));
+  assert.ok(capConf.remote.urls.includes('wavepatch://*'));
+});
+
+
 

@@ -8,13 +8,14 @@
     "sync:python": "node scripts/sync-python-bundle.mjs",
     "check:python": "node scripts/sync-python-bundle.mjs --check",
     "build": "node scripts/sync-python-bundle.mjs && vite build && node scripts/generate-single-html.js",
+    "build:patch": "npm run build && node scripts/build-frontend-patch.mjs",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "tauri:icons": "node scripts/generate-tauri-icons.mjs",
     "tauri:dev": "npx --yes @tauri-apps/cli@^2 dev",
     "tauri:portable": "npx --yes @tauri-apps/cli@^2 build --no-bundle",
-    "test": "tsx --test src/modules/dptAnalyzer.test.ts src/modules/thermalWorkbenchFeatures.test.ts src/modules/focThermalSteady.test.ts src/modules/focSteadyHandoff.test.ts src/modules/focMosDeviceProfiles.test.ts src/modules/focThermal/tempPowerRom.test.ts src/modules/thermalEngine.test.ts src/modules/filter.test.ts src/modules/excelTimeAlignment.test.ts src/modules/timeSeriesModules.test.ts src/modules/engineeringAudit.test.ts src/modules/engineeringEnhancements.test.ts src/modules/themeManager.test.ts src/modules/uiInteractionHelpers.test.ts src/modules/focDyno/focDyno.test.ts src/modules/focDyno/hardwareWorkflow.test.ts src/modules/focDyno/upgradeFeatures.test.ts src/modules/importAndPwmFixes.test.ts src/modules/compareImportWorkflow.test.ts src/modules/ltspiceAdaptiveAnalysis.test.ts src/modules/desktopAccel.test.ts src/parsers/csvParser.test.ts src/parsers/excelParser.test.ts",
+    "test": "tsx --test src/modules/dptAnalyzer.test.ts src/modules/thermalWorkbenchFeatures.test.ts src/modules/focThermalSteady.test.ts src/modules/focSteadyHandoff.test.ts src/modules/focMosDeviceProfiles.test.ts src/modules/focThermal/tempPowerRom.test.ts src/modules/thermalEngine.test.ts src/modules/filter.test.ts src/modules/excelTimeAlignment.test.ts src/modules/timeSeriesModules.test.ts src/modules/engineeringAudit.test.ts src/modules/engineeringEnhancements.test.ts src/modules/themeManager.test.ts src/modules/uiInteractionHelpers.test.ts src/modules/focDyno/focDyno.test.ts src/modules/focDyno/hardwareWorkflow.test.ts src/modules/focDyno/upgradeFeatures.test.ts src/modules/importAndPwmFixes.test.ts src/modules/compareImportWorkflow.test.ts src/modules/ltspiceAdaptiveAnalysis.test.ts src/modules/desktopAccel.test.ts src/modules/mosSelector/wccaEngine.test.ts src/parsers/csvParser.test.ts src/parsers/excelParser.test.ts",
     "test:foc-steady": "tsx --test src/modules/focThermalSteady.test.ts src/modules/focSteadyHandoff.test.ts"
   },
   "dependencies": {

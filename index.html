@@ -48,6 +48,9 @@
           <button id="wsFocDynoBtn" type="button" aria-pressed="false" class="wvp-seg-btn wvp-ws-btn px-2.5 py-0.5 rounded-xs whitespace-nowrap cursor-pointer">
             FOC 测功台
           </button>
+          <button id="wsMosSelectorBtn" type="button" aria-pressed="false" class="wvp-seg-btn wvp-ws-btn px-2.5 py-0.5 rounded-xs whitespace-nowrap cursor-pointer">
+            MOS 选型台
+          </button>
         </div>
         <div class="scope-only h-4 w-px bg-line shrink-0"></div>
         <div id="tabsContainer" class="scope-only flex items-center gap-1 overflow-x-auto"></div>
@@ -129,6 +132,15 @@
             <div class="scope-only my-1 border-t border-line"></div>
             <button id="togglePanelBtn" type="button" class="scope-only text-left px-3 py-1.5 hover:bg-hover text-xs text-fg-secondary hover:text-fg cursor-pointer" title="展开或收起右侧示波器控制面板">收起面板</button>
             <button id="openShortcutsModalBtn" class="scope-only text-left px-3 py-1.5 hover:bg-hover text-xs text-fg-muted hover:text-fg font-mono cursor-pointer">快捷键一览 (?)</button>
+            <div id="desktopPatchSection" class="hidden flex-col">
+              <div class="my-1 border-t border-line"></div>
+              <div class="px-3 py-1 flex items-center justify-between gap-2 wvp-dropdown-keep-open">
+                <span class="text-[10px] font-medium text-fg-muted whitespace-nowrap">前端内核</span>
+                <span id="desktopPatchStatusText" class="text-[10px] font-mono text-accent truncate max-w-[132px]">内置前端</span>
+              </div>
+              <button id="installDesktopPatchBtn" type="button" class="text-left px-3 py-1.5 hover:bg-hover text-xs text-accent font-medium cursor-pointer" title="选择 wave-patch.html 立即热更新前端界面，无需重编 EXE">导入前端补丁 (.html)...</button>
+              <button id="removeDesktopPatchBtn" type="button" class="hidden text-left px-3 py-1.5 hover:bg-hover text-xs text-fg-secondary hover:text-fg cursor-pointer" title="移除外置补丁并恢复 EXE 内置前端">还原内置前端</button>
+            </div>
           </div>
         </div>
       </div>
@@ -726,6 +738,9 @@
 
     <!-- Embedded FOC DynoLab V2 Workspace -->
     <section id="focDynoLabView" class="hidden flex-1 min-h-0 overflow-y-auto"></section>
+
+    <!-- Embedded MOSFET WCCA Selector Workspace -->
+    <section id="mosSelectorView" class="hidden flex-1 min-h-0 overflow-y-auto"></section>
 
     <!-- Global Non-Blocking Stacked Toast Container (Shared by Scope & FOC DynoLab) -->
     <div id="scopeToast" class="wvp-toast-stack" role="status" aria-live="polite"></div>

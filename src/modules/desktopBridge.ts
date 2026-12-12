@@ -614,6 +614,35 @@ export async function getAppFullscreenState(): Promise<boolean> {
   return typeof document !== 'undefined' && Boolean(document.fullscreenElement);
 }
 
+export interface DesktopPatchStatus {
+  coreApiVersion: number;
+  activeSource: 'builtin' | 'patch-dir' | 'patch-html';
+  patchVersion: string | null;
+  patchPath: string | null;
+  fallbackReason: string | null;
+  safeMode: boolean;
+  exeDir: string;
+}
+
+export async function getDesktopPatchStatusNative(): Promise<DesktopPatchStatus | null> {
+  if (!isTauriDesktop()) return null;
+  try {
+    return await invokeTauri<DesktopPatchStatus>('get_desktop_patch_status');
+  } catch {
+    return null;
+  }
+}
+
+export async function installFrontendPatchNative(): Promise<DesktopPatchStatus | null> {
+  if (!isTauriDesktop()) return null;
+  return invokeTauri<DesktopPatchStatus | null>('install_frontend_patch_dialog');
+}
+
+export async function removeFrontendPatchNative(): Promise<DesktopPatchStatus | null> {
+  if (!isTauriDesktop()) return null;
+  return invokeTauri<DesktopPatchStatus>('remove_frontend_patch');
+}
+
 /**
  * Accelerated LTspice `.raw` parser for Web & Standalone HTML:
  * Routes large binary `.raw` buffers (>= 1.5 MB) to the inline Web Worker pool so the UI

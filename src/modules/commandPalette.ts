@@ -34,7 +34,7 @@ export function filterCommandItems<T extends Pick<CommandPaletteItem, 'label' | 
 
 export interface CommandPaletteCallbacks {
   onApplyTheme: (themeId: ThemeId) => void;
-  onSwitchWorkspace: (ws: 'scope' | 'focDyno') => void;
+  onSwitchWorkspace: (ws: 'scope' | 'focDyno' | 'mosSelector') => void;
 }
 
 let overlayEl: HTMLElement | null = null;
@@ -54,7 +54,7 @@ function clickElementById(id: string): void {
 
 function buildCommands(cb: CommandPaletteCallbacks): CommandPaletteItem[] {
   const ensureScopeThenClick = (id: string) => {
-    if (document.body.dataset.workspace === 'focDyno') {
+    if (document.body.dataset.workspace && document.body.dataset.workspace !== 'scope') {
       cb.onSwitchWorkspace('scope');
     }
     requestAnimationFrame(() => clickElementById(id));
@@ -97,6 +97,7 @@ function buildCommands(cb: CommandPaletteCallbacks): CommandPaletteItem[] {
     // 工作区与主题
     { id: 'ws-scope', group: '工作区与主题', label: '切换到 示波器 工作区', keywords: 'workspace scope oscilloscope 示波器', action: () => cb.onSwitchWorkspace('scope') },
     { id: 'ws-foc', group: '工作区与主题', label: '切换到 FOC 测功台 工作区', keywords: 'workspace foc dyno motor pmsm 测功台 电机', action: () => cb.onSwitchWorkspace('focDyno') },
+    { id: 'ws-mos', group: '工作区与主题', label: '切换到 MOS 选型台 (WCCA) 工作区', keywords: 'workspace mos mosfet wcca selector rds loss 选型 器件 损耗', action: () => cb.onSwitchWorkspace('mosSelector') },
     { id: 'theme-daylight', group: '工作区与主题', label: '主题：现代浅灰 (Daylight)', keywords: 'theme light daylight 浅灰 明亮 主题', action: () => cb.onApplyTheme('daylight') },
     { id: 'theme-obsidian', group: '工作区与主题', label: '主题：精密深灰 (Obsidian)', keywords: 'theme dark obsidian 深灰 暗色 主题', action: () => cb.onApplyTheme('obsidian') },
     { id: 'theme-midnight', group: '工作区与主题', label: '主题：深海蓝 (Midnight)', keywords: 'theme midnight blue 深海蓝 主题', action: () => cb.onApplyTheme('midnight') },

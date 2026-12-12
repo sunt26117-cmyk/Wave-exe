@@ -23,7 +23,10 @@ import { estimateSpeedFromSignal, computeTwoChannelPhaseDiff } from './modules/m
 import { runBatchAnalysisOnFiles, exportBatchResultsCSV, BatchFileRow } from './modules/batchAnalyzer';
 import {
   getAppFullscreenState,
+  getDesktopPatchStatusNative,
+  installFrontendPatchNative,
   isTauriDesktop,
+  removeFrontendPatchNative,
   takeStartupFilesNative,
   toggleAppFullscreen,
 } from './modules/desktopBridge';
@@ -125,8 +128,10 @@ let thermalCtrl: ThermalWorkbenchController | null = null;
 let thermalCtrlPromise: Promise<ThermalWorkbenchController> | null = null;
 let focDynoMounted = false;
 let focDynoMountPromise: Promise<void> | null = null;
+let mosSelectorMounted = false;
+let mosSelectorMountPromise: Promise<void> | null = null;
 let filterCtrl: FilterWorkbenchController | null = null;
-let activeWorkspace: 'scope' | 'focDyno' = 'scope';
+let activeWorkspace: 'scope' | 'focDyno' | 'mosSelector' = 'scope';
 
 let scopeCursorPicker: ScopeCursorPicker;
 
@@ -280,33 +285,82 @@ function ensureFocDynoMounted(): Promise<void> {
   return focDynoMountPromise;
 }
 
-let lastFocStatusText: string = '[FOC 测功台] 就绪';
+function ensureMosSelectorMounted(): Promise<void> {
+  if (mosSelectorMounted) return Promise.resolve();
+  if (!mosSelectorMountPromise) {
+    const mosRootEl = document.getElementById('mosSelectorView');
+    if (!mosRootEl) return Promise.resolve();
+    mosRootEl.innerHTML =
+      '<div class="flex items-center justify-center h-full w-full text-xs text-fg-muted font-mono">正在加载 MOS 选型台模块...</div>';
+    mosSelectorMountPromise = Promise.all([
+      import('react'),
+      import('react-dom/client'),
+      import('./components/mosSelector/MosSelectorApp'),
+    ])
+      .then(([ReactMod, ReactDomClient, { MosSelectorApp }]) => {
+        const React = ReactMod.default;
+        const reactRoot = ReactDomClient.createRoot(mosRootEl);
+        reactRoot.render(
+          React.createElement(MosSelectorApp, {
+            onSendTabToScope: (tab) => {
+              app.addTab(tab);
+              switchWorkspace('scope');
+            },
+            onNotify: (msg, level = 'info') => app.showToast(msg, level),
+          })
+        );
+        mosSelectorMounted = true;
+      })
+      .catch((err) => {
+        mosSelectorMountPromise = null;
+        mosRootEl.innerHTML =
+          '<div class="flex items-center justify-center h-full w-full text-xs text-red-500 font-mono">MOS 选型台模块加载失败，请重试。</div>';
+        throw err;
+      });
+  }
+  return mosSelectorMountPromise;
+}
 
-function switchWorkspace(target: 'scope' | 'focDyno') {
+let lastFocStatusText: string = '[FOC 测功台] 就绪';
+let lastMosStatusText: string = '[MOSFET WCCA 选型台] 就绪 · WCCA 详情页支持一键 Push 开关波形至示波器';
+
+function switchWorkspace(target: 'scope' | 'focDyno' | 'mosSelector') {
   activeWorkspace = target;
-  if (target === 'focDyno') scopeCursorPicker?.cancel();
+  if (target !== 'scope') scopeCursorPicker?.cancel();
   document.body.dataset.workspace = target;
   const scopeMain = document.getElementById('scopeWorkspaceMain');
   const dynoView = document.getElementById('focDynoLabView');
+  const mosView = document.getElementById('mosSelectorView');
   const wsScopeBtn = document.getElementById('wsScopeBtn');
   const wsDynoBtn = document.getElementById('wsFocDynoBtn');
+  const wsMosBtn = document.getElementById('wsMosSelectorBtn');
   const togglePanelBtn = document.getElementById('togglePanelBtn');
 
   const isScope = target === 'scope';
+  const isFoc = target === 'focDyno';
+  const isMos = target === 'mosSelector';
   if (scopeMain) scopeMain.classList.toggle('hidden', !isScope);
-  if (dynoView) dynoView.classList.toggle('hidden', isScope);
+  if (dynoView) dynoView.classList.toggle('hidden', !isFoc);
+  if (mosView) mosView.classList.toggle('hidden', !isMos);
   if (togglePanelBtn) togglePanelBtn.classList.toggle('hidden', !isScope);
 
   wsScopeBtn?.setAttribute('aria-pressed', isScope ? 'true' : 'false');
-  wsDynoBtn?.setAttribute('aria-pressed', !isScope ? 'true' : 'false');
+  wsDynoBtn?.setAttribute('aria-pressed', isFoc ? 'true' : 'false');
+  wsMosBtn?.setAttribute('aria-pressed', isMos ? 'true' : 'false');
 
   if (isScope) {
     app?.refreshStatusBar();
     requestAnimationFrame(() => app?.handleResize());
-  } else {
+  } else if (isFoc) {
     const statusEl = document.getElementById('statusBarContent');
     if (statusEl) statusEl.innerText = lastFocStatusText;
     void ensureFocDynoMounted().then(() => {
+      window.dispatchEvent(new CustomEvent('wvp-workspace-shown'));
+    });
+  } else {
+    const statusEl = document.getElementById('statusBarContent');
+    if (statusEl) statusEl.innerText = lastMosStatusText;
+    void ensureMosSelectorMounted().then(() => {
       window.dispatchEvent(new CustomEvent('wvp-workspace-shown'));
     });
   }
@@ -404,8 +458,8 @@ window.addEventListener('DOMContentLoaded', () => {
   });
 
   window.addEventListener('wvp-switch-workspace', (ev: Event) => {
-    const target = (ev as CustomEvent<{ target?: 'scope' | 'focDyno' }>).detail?.target;
-    if (target === 'scope' || target === 'focDyno') {
+    const target = (ev as CustomEvent<{ target?: 'scope' | 'focDyno' | 'mosSelector' }>).detail?.target;
+    if (target === 'scope' || target === 'focDyno' || target === 'mosSelector') {
       switchWorkspace(target);
     }
   });
@@ -494,9 +548,10 @@ window.addEventListener('DOMContentLoaded', () => {
       .catch((err) => app.showToast(`MOS 热仿真模块加载失败：${err instanceof Error ? err.message : String(err)}`, 'error'));
   });
 
-  // Workspace switcher buttons (FOC DynoLab mounts lazily on first switch)
+  // Workspace switcher buttons (FOC DynoLab & MOS Selector mount lazily on first switch)
   document.getElementById('wsScopeBtn')?.addEventListener('click', () => switchWorkspace('scope'));
   document.getElementById('wsFocDynoBtn')?.addEventListener('click', () => switchWorkspace('focDyno'));
+  document.getElementById('wsMosSelectorBtn')?.addEventListener('click', () => switchWorkspace('mosSelector'));
 
   // Live-sync open analysis panels (Measurement Modal, Filter, LTspice badge) when active tab, viewport, or cursors change
   let lastSyncedTabId: string | null = null;
@@ -578,7 +633,7 @@ window.addEventListener('DOMContentLoaded', () => {
     }
   });
 
-  // Auto-open any waveform files dragged onto the EXE icon or passed via CLI args
+  // Auto-open any waveform files dragged onto the EXE icon or passed via CLI args + Desktop Frontend Patch controls
   if (isTauriDesktop()) {
     void takeStartupFilesNative()
       .then((startupFiles) => {
@@ -589,6 +644,66 @@ window.addEventListener('DOMContentLoaded', () => {
       .catch(() => {
         // ignore startup CLI arg lookup errors
       });
+
+    const patchSection = document.getElementById('desktopPatchSection');
+    const patchStatusEl = document.getElementById('desktopPatchStatusText');
+    const installPatchBtn = document.getElementById('installDesktopPatchBtn');
+    const removePatchBtn = document.getElementById('removeDesktopPatchBtn');
+
+    const renderPatchStatus = (status: Awaited<ReturnType<typeof getDesktopPatchStatusNative>>) => {
+      if (!status || !patchSection) return;
+      patchSection.classList.remove('hidden');
+      patchSection.classList.add('flex');
+      const isExternal = status.activeSource !== 'builtin';
+      if (patchStatusEl) {
+        patchStatusEl.innerText = isExternal
+          ? `补丁 ${status.patchVersion || status.activeSource}`
+          : `内置 (Core v${status.coreApiVersion})`;
+        patchStatusEl.title = isExternal
+          ? `已加载外置前端补丁：${status.patchPath || status.activeSource}`
+          : `当前使用 EXE 内置前端（内核 API v${status.coreApiVersion}）`;
+      }
+      if (removePatchBtn) {
+        removePatchBtn.classList.toggle('hidden', !isExternal);
+      }
+    };
+
+    void getDesktopPatchStatusNative()
+      .then((status) => {
+        renderPatchStatus(status);
+        if (status?.fallbackReason) {
+          app.showToast(status.fallbackReason, 'warn');
+        }
+      })
+      .catch(() => {
+        // ignore patch status errors
+      });
+
+    installPatchBtn?.addEventListener('click', () => {
+      void installFrontendPatchNative()
+        .then((nextStatus) => {
+          if (nextStatus) {
+            renderPatchStatus(nextStatus);
+            app.showToast(`前端补丁已安装（${nextStatus.patchVersion || '已生效'}），正在切换界面...`, 'info');
+          }
+        })
+        .catch((err) => {
+          app.showToast(`前端补丁校验失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+        });
+    });
+
+    removePatchBtn?.addEventListener('click', () => {
+      void removeFrontendPatchNative()
+        .then((nextStatus) => {
+          if (nextStatus) {
+            renderPatchStatus(nextStatus);
+            app.showToast('已移除外置前端补丁，正在还原 EXE 内置界面...', 'info');
+          }
+        })
+        .catch((err) => {
+          app.showToast(`还原内置前端失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+        });
+    });
   }
 });
 

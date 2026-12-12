@@ -31,6 +31,11 @@
   "bundle": {
     "active": true,
     "targets": ["nsis"],
+    "publisher": "WAVE-Test Engineering",
+    "copyright": "Copyright (c) 2026 WAVE-Test Engineering. All rights reserved.",
+    "category": "DeveloperTool",
+    "shortDescription": "WAVE-Test Pro — Oscilloscope, FOC Dyno, MOSFET WCCA & Electro-Thermal Workbench",
+    "longDescription": "Desktop engineering workbench for oscilloscope waveform analysis, LTspice binary raw inspection, FOC motor dyno calibration, automotive MOSFET WCCA selection, and electro-thermal simulation.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

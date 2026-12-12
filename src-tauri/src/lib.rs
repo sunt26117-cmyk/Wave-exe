@@ -1,14 +1,16 @@
 mod dpt_loss_engine;
 mod ipc_codec;
+mod patch_loader;
 mod rom_engine;
 mod thermal_solver_engine;
 mod waveform_engine;
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 use tauri::ipc::{InvokeBody, Request, Response};
+use tauri::{Manager, Url};
 use tauri_plugin_dialog::DialogExt;
 
 #[derive(Debug, Clone, Serialize)]
@@ -36,6 +38,7 @@ struct WriteLocalFileMeta {
 }
 
 struct StartupFilesState(Mutex<Vec<NativePickedFileInfo>>);
+struct PatchRuntimeState(Arc<Mutex<patch_loader::PatchRuntime>>);
 
 fn build_picked_file_info(path_buf: PathBuf) -> NativePickedFileInfo {
     let file_name = path_buf
@@ -262,6 +265,93 @@ fn is_window_fullscreen(window: tauri::WebviewWindow) -> Result<bool, String> {
         .map_err(|e| format!("读取窗口全屏状态失败: {}", e))
 }
 
+/// Returns current external frontend patch status, core API version, and any fallback reason.
+#[tauri::command]
+fn get_desktop_patch_status(
+    state: tauri::State<'_, PatchRuntimeState>,
+) -> Result<patch_loader::DesktopPatchStatus, String> {
+    let guard = state
+        .0
+        .lock()
+        .map_err(|_| "读取补丁状态锁异常。".to_string())?;
+    Ok(guard.status.clone())
+}
+
+/// Lets the user select a single-file `wave-patch.html` patch, verifies & installs it next to the EXE,
+/// and immediately navigates the main window to the patched UI (zero restart required).
+#[tauri::command]
+async fn install_frontend_patch_dialog(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, PatchRuntimeState>,
+) -> Result<Option<patch_loader::DesktopPatchStatus>, String> {
+    let dialog_win = window.clone();
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .set_parent(&dialog_win)
+            .set_title("选择前端补丁文件 (wave-patch.html) — WAVE-Test Pro")
+            .add_filter("WAVE-Test 前端补丁", &["html", "htm"])
+            .blocking_pick_file()
+    })
+    .await
+    .map_err(|e| format!("补丁选择对话框异常: {}", e))?;
+
+    let Some(fp) = picked else {
+        return Ok(None);
+    };
+    let src_path = file_path_to_pathbuf(fp);
+    let exe_dir = patch_loader::current_exe_dir();
+    let new_runtime = tauri::async_runtime::spawn_blocking(move || {
+        patch_loader::install_single_html_patch(&src_path, &exe_dir)
+    })
+    .await
+    .map_err(|e| format!("安装前端补丁线程异常: {}", e))??;
+
+    let target_url_str = new_runtime.entry_url();
+    let new_status = new_runtime.status.clone();
+    {
+        let mut guard = state
+            .0
+            .lock()
+            .map_err(|_| "更新补丁状态锁异常。".to_string())?;
+        *guard = new_runtime;
+    }
+
+    if let Ok(parsed_url) = Url::parse(&target_url_str) {
+        let _ = window.navigate(parsed_url);
+    }
+    Ok(Some(new_status))
+}
+
+/// Removes external patch files from the EXE directory and immediately restores the built-in frontend.
+#[tauri::command]
+async fn remove_frontend_patch(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, PatchRuntimeState>,
+) -> Result<patch_loader::DesktopPatchStatus, String> {
+    let exe_dir = patch_loader::current_exe_dir();
+    let new_runtime =
+        tauri::async_runtime::spawn_blocking(move || patch_loader::remove_external_patches(&exe_dir))
+            .await
+            .map_err(|e| format!("移除前端补丁线程异常: {}", e))??;
+
+    let builtin_url_str = patch_loader::builtin_origin_url();
+    let new_status = new_runtime.status.clone();
+    {
+        let mut guard = state
+            .0
+            .lock()
+            .map_err(|_| "更新补丁状态锁异常。".to_string())?;
+        *guard = new_runtime;
+    }
+
+    if let Ok(parsed_url) = Url::parse(&builtin_url_str) {
+        let _ = window.navigate(parsed_url);
+    }
+    Ok(new_status)
+}
+
 /// Fast zero-allocation header & run-boundary inspection for huge LTspice binary `.raw` files.
 #[tauri::command]
 async fn inspect_ltspice_raw_native(
@@ -436,9 +526,54 @@ async fn native_rom_extract_steps_parallel(request: Request<'_>) -> Result<Respo
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let startup_files = collect_startup_files();
+    let patch_runtime = Arc::new(Mutex::new(patch_loader::resolve_startup_patch()));
+    let protocol_patch_ref = Arc::clone(&patch_runtime);
+    let setup_patch_ref = Arc::clone(&patch_runtime);
+
     tauri::Builder::default()
         .manage(StartupFilesState(Mutex::new(startup_files)))
+        .manage(PatchRuntimeState(patch_runtime))
         .plugin(tauri_plugin_dialog::init())
+        .register_uri_scheme_protocol("wavepatch", move |_ctx, request| {
+            let req_path = request.uri().path();
+            let (status, mime, body) = match protocol_patch_ref.lock() {
+                Ok(guard) => guard.serve_request(req_path),
+                Err(_) => (
+                    500,
+                    "text/plain; charset=utf-8",
+                    b"Patch runtime lock poisoned.".to_vec(),
+                ),
+            };
+            tauri::http::Response::builder()
+                .status(status)
+                .header("Content-Type", mime)
+                .header("Cache-Control", "no-store")
+                .header("Access-Control-Allow-Origin", "*")
+                .body(body)
+                .unwrap_or_else(|_| {
+                    tauri::http::Response::builder()
+                        .status(500)
+                        .body(Vec::new())
+                        .expect("empty fallback response")
+                })
+        })
+        .setup(move |app| {
+            let maybe_target = setup_patch_ref.lock().ok().and_then(|guard| {
+                if guard.is_external_active() {
+                    Some(guard.entry_url())
+                } else {
+                    None
+                }
+            });
+            if let Some(url_str) = maybe_target {
+                if let (Some(win), Ok(parsed_url)) =
+                    (app.get_webview_window("main"), Url::parse(&url_str))
+                {
+                    let _ = win.navigate(parsed_url);
+                }
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             take_startup_files,
             pick_waveform_files,
@@ -448,6 +583,9 @@ pub fn run() {
             write_local_file_raw,
             toggle_window_fullscreen,
             is_window_fullscreen,
+            get_desktop_patch_status,
+            install_frontend_patch_dialog,
+            remove_frontend_patch,
             inspect_ltspice_raw_native,
             parse_ltspice_raw_native,
             read_local_file_bytes,
