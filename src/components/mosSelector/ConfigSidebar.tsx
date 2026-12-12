@@ -1,3 +1,4 @@
+import { usesRl } from '../../modules/mosSelector/physics/steadyRl';
 import { useState } from 'react';
 import { ChevronDown, ChevronRight, Play, RotateCcw, Save, Trash2 } from 'lucide-react';
 import type { AutomotivePreset, OperatingConfig, SavedConfigPreset } from '../../modules/mosSelector/types';
@@ -26,6 +27,10 @@ const TOPO_SHORT: Record<OperatingConfig['topology'], string> = {
   STATIC_SWITCH: '常通开关',
 };
 
+function loadLabel(c: OperatingConfig) {
+  return usesRl(c) ? `${c.loadRMilliohm}mΩ/${c.loadLUh}µH` : `${c.iload.typ}A`;
+}
+
 function ScalarField({
   id,
   label,
@@ -39,7 +44,7 @@ function ScalarField({
   id: string;
   label: string;
   value: number;
-  step?: number;
+  step?: number | 'any';
   min?: number;
   max?: number;
   unit?: string;
@@ -111,7 +116,7 @@ export function ConfigSidebar({
   };
 
   const handleSaveCurrentConfig = () => {
-    const defaultLabel = `${TOPO_SHORT[cfg.topology]}_${cfg.fswKhz}kHz_${cfg.iload.typ}A`;
+    const defaultLabel = `${TOPO_SHORT[cfg.topology]}_${cfg.fswKhz}kHz_${loadLabel(cfg)}`;
     const targetName = saveName.trim() || defaultLabel;
     onSaveSidebarConfig(targetName);
     setSaveName(targetName);
@@ -122,6 +127,26 @@ export function ConfigSidebar({
       aria-label="车载 12V 工况与驱动参数配置"
       className="w-full lg:w-[348px] xl:w-[360px] shrink-0 bg-elevated border border-line rounded-lg divide-y divide-line"
     >
+      {/* 顶部计算触发栏 */}
+      <div className="p-3 bg-elevated rounded-t-lg space-y-1.5 lg:sticky lg:top-12 z-10">
+        <button
+          id="btn_sidebar_compute"
+          type="button"
+          onClick={onRunCompute}
+          className={`w-full inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+            isDirty
+              ? 'bg-accent hover:bg-accent-hover text-accent-fg ring-2 ring-accent/30'
+              : 'bg-panel hover:bg-hover text-fg border border-line-strong'
+          }`}
+        >
+          <Play className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
+          <span>{isDirty ? '应用参数并开始计算' : '重新计算 WCCA'}</span>
+        </button>
+        <div className="text-[11px] text-fg-muted text-center">
+          {isDirty ? '检测到工况或器件改动，点击按钮刷新图表与结果' : '当前曲线与评估数据已为最新计算结果'}
+        </div>
+      </div>
+
       {/* 已保存工况选择菜单 + 车载 12V 预设 */}
       <div className="p-3.5 space-y-2.5">
         <div className="flex items-center justify-between">
@@ -157,7 +182,7 @@ export function ConfigSidebar({
               <optgroup label={`我保存的左侧工况 (${savedConfigs.length})`}>
                 {savedConfigs.map((item) => (
                   <option key={item.id} value={`saved:${item.id}`}>
-                    {item.name} · {TOPO_SHORT[item.config.topology]} {item.config.fswKhz}kHz/{item.config.iload.typ}A
+                    {item.name} · {TOPO_SHORT[item.config.topology]} {item.config.fswKhz}kHz/{loadLabel(item.config)}
                   </option>
                 ))}
               </optgroup>
@@ -281,14 +306,14 @@ export function ConfigSidebar({
             </div>
           )}
 
-          {isSingle && (
+          {(isSingle || isHalfBridge) && (
             <div className="flex flex-col gap-1">
               <label htmlFor="cfg_singleSwitchLoadType" className="text-[11.5px] font-medium text-fg-secondary">
-                单管负载性质（决定开关交叠系数）
+                负载模型
               </label>
               <select
                 id="cfg_singleSwitchLoadType"
-                value={cfg.singleSwitchLoadType}
+                value={isHalfBridge && cfg.singleSwitchLoadType === 'RESISTIVE' ? 'INDUCTIVE' : cfg.singleSwitchLoadType}
                 onChange={(e) =>
                   onChange({
                     singleSwitchLoadType: e.target.value as OperatingConfig['singleSwitchLoadType'],
@@ -296,8 +321,9 @@ export function ConfigSidebar({
                 }
                 className="w-full rounded-md border border-line-strong bg-elevated px-2.5 py-1.5 text-xs text-fg focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/20"
               >
-                <option value="INDUCTIVE">感性续流负载（电磁阀/电机，系数 0.5）</option>
-                <option value="RESISTIVE">阻性负载（加热膜/灯泡/PTC，系数 1/6）</option>
+                <option value="INDUCTIVE">感性续流（恒流近似）</option>
+                {isSingle && <option value="RESISTIVE">阻性负载（加热膜/灯泡/PTC，系数 1/6）</option>}
+                <option value="RL">串联 RL（周期稳态）</option>
               </select>
             </div>
           )}
@@ -369,15 +395,47 @@ export function ConfigSidebar({
             onChange={(vbus) => onChange({ vbus })}
           />
 
-          <BoundedParamRow
-            idPrefix="cfg_iload"
-            label={isThreePhase ? '相电流 Iph_rms' : '总负载电流 Id'}
-            unit="A"
-            step="any"
-            minBound={0}
-            value={cfg.iload}
-            onChange={(iload) => onChange({ iload })}
-          />
+          {usesRl(cfg) ? (
+            <div className="rounded-md bg-well/80 border border-accent/35 p-2.5 space-y-2">
+              <div className="grid grid-cols-2 gap-2">
+                <ScalarField
+                  id="cfg_rl_r"
+                  label="绕组电阻 R"
+                  unit="mΩ"
+                  min={0}
+                  step="any"
+                  value={cfg.loadRMilliohm}
+                  onChange={(loadRMilliohm) => onChange({ loadRMilliohm })}
+                />
+                <ScalarField
+                  id="cfg_rl_l"
+                  label="绕组电感 L"
+                  unit="µH"
+                  min={0}
+                  step="any"
+                  value={cfg.loadLUh}
+                  onChange={(loadLUh) => onChange({ loadLUh })}
+                />
+              </div>
+              <p className="text-[11.5px] leading-relaxed text-fg-secondary">
+                输入工作温度下的整路 R、L。按母线、占空比和频率求稳态电流，反电动势为零。
+                {isHalfBridge ? '按同型号上下管同步续流。' : '外部续流管压降以本管 Vsd 估算。'}
+              </p>
+              {!(cfg.loadRMilliohm > 0 && cfg.loadLUh > 0 && cfg.fswKhz > 0) && (
+                <p className="text-xs text-rose-500 font-medium">R、L 和频率都必须大于零。</p>
+              )}
+            </div>
+          ) : (
+            <BoundedParamRow
+              idPrefix="cfg_iload"
+              label={isThreePhase ? '相电流 Iph_rms' : '总负载电流 Id'}
+              unit="A"
+              step="any"
+              minBound={0}
+              value={cfg.iload}
+              onChange={(iload) => onChange({ iload })}
+            />
+          )}
 
           {(isHalfBridge || isSingle) && (
             <div className="space-y-1">
@@ -412,13 +470,13 @@ export function ConfigSidebar({
           )}
         </div>
 
-        {isSingle && cfg.singleSwitchLoadType === 'INDUCTIVE' && (
+        {isSingle && cfg.singleSwitchLoadType !== 'RESISTIVE' && (
           <label className="flex items-center gap-2 text-xs text-fg-secondary cursor-pointer pt-0.5">
             <input
               type="checkbox"
               checked={cfg.singleSwitchHasQrr}
               onChange={(e) => onChange({ singleSwitchHasQrr: e.target.checked })}
-              className="rounded border-line-strong text-accent focus:ring-blue-600"
+              className="rounded border-line-strong accent-[var(--accent)]"
             />
             <span>感性负载续流管计入反向恢复 Qrr 损耗</span>
           </label>
@@ -485,13 +543,17 @@ export function ConfigSidebar({
             />
             <BoundedParamRow
               idPrefix="cfg_rPdCC"
-              label="下拉内阻 R_pd"
+              label="关断保持 R_pd"
+              hint="仅用于米勒误导通校核"
               unit="Ω"
               step="any"
               minBound={0}
               value={cfg.rPdCC}
               onChange={(rPdCC) => onChange({ rPdCC })}
             />
+            <p className="text-[11px] leading-relaxed text-fg-muted">
+              假设 VCP 余量足够，充电按设定拉电流。放电取 I_sink 与 Vgs(t)/(Rg_ext + Rg_int) 中较小值。R_pd 仅用于关断保持时的米勒校核。
+            </p>
           </div>
         ) : (
           <div className="space-y-3">
@@ -601,25 +663,6 @@ export function ConfigSidebar({
         )}
       </div>
 
-      {/* 底部计算触发栏 */}
-      <div className="p-3.5 bg-well/75 rounded-b-lg space-y-2">
-        <button
-          id="btn_sidebar_compute"
-          type="button"
-          onClick={onRunCompute}
-          className={`w-full inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
-            isDirty
-              ? 'bg-accent hover:bg-accent-hover text-accent-fg ring-2 ring-accent/30'
-              : 'bg-elevated hover:bg-hover text-fg border border-line-strong'
-          }`}
-        >
-          <Play className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
-          <span>{isDirty ? '应用参数并开始计算' : '重新计算 WCCA'}</span>
-        </button>
-        <div className="text-[11px] text-fg-muted text-center">
-          {isDirty ? '检测到工况或器件改动，点击按钮刷新图表与结果' : '当前曲线与评估数据已为最新计算结果'}
-        </div>
-      </div>
     </aside>
   );
 }

@@ -1,3 +1,4 @@
+import { usesRl } from './physics/steadyRl';
 import type {
   BoundedParam,
   DualTempSweepResult,
@@ -326,6 +327,7 @@ export function buildWccaReportSheets(
       continue;
     }
     const notes: string[] = [];
+    if (r.typ.rl) notes.push(`RL Typ 谷/均/峰 ${[r.typ.rl.valleyA, r.typ.rl.averageA, r.typ.rl.peakA].map((v) => v.toFixed(3)).join('/')} A`);
     if (r.derating.pwmTimingStatus !== 'PASS' && r.derating.pwmTimingStatus !== 'N/A') {
       notes.push(`脉宽:${r.derating.pwmTimingStatus}`);
     }
@@ -368,24 +370,28 @@ export function buildWccaReportSheets(
       '主功率拓扑',
       '拓扑类型',
       cfg.topology,
-      cfg.topology === 'HALF_BRIDGE_SYNC'
-        ? `管位: ${cfg.bridgeSide}（默认上下桥同型号）`
-        : cfg.topology === 'SINGLE_SWITCH'
-          ? `负载性质: ${cfg.singleSwitchLoadType === 'RESISTIVE' ? '阻性 (1/6)' : '感性续流 (0.5)'}`
-          : '',
+      usesRl(cfg)
+        ? `稳态 RL · ${cfg.topology === 'HALF_BRIDGE_SYNC' ? cfg.bridgeSide : '外部续流'}`
+        : cfg.topology === 'HALF_BRIDGE_SYNC'
+          ? `管位: ${cfg.bridgeSide}（默认上下桥同型号）`
+          : cfg.topology === 'SINGLE_SWITCH'
+            ? `负载性质: ${cfg.singleSwitchLoadType === 'RESISTIVE' ? '阻性 (1/6)' : '感性续流 (0.5)'}`
+            : '',
     ],
     ['开关频率', 'PWM 频率 fsw (单值)', `${cfg.topology === 'STATIC_SWITCH' ? 0 : cfg.fswKhz} kHz`, '100% 直通模式强制 fsw=0'],
     ['车载12V电压', '稳态供电母线 Vbus', fmtBounded(cfg.vbus, 'V'), `稳态耐压降额红线: ${(cfg.vdsDeratingFactor * 100).toFixed(0)}% × Vds_max`],
-    ['负载与并联', '总负载电流 I_load', fmtBounded(cfg.iload, 'A'), `并联 ${cfg.parallelCount} 颗，单管Max含 ×${cfg.parallelImbalance} 偏流，整路按 I_load/N 独立求解再 ×N`],
+    usesRl(cfg)
+      ? ['负载与并联', '串联 RL', `${cfg.loadRMilliohm} mΩ / ${cfg.loadLUh} µH`, `并联 ${cfg.parallelCount} 颗。额定工况按 D 求流，扫描按平均电流反算 D，直通曲线按扫描电流估算。`]
+      : ['负载与并联', '总负载电流 I_load', fmtBounded(cfg.iload, 'A'), `并联 ${cfg.parallelCount} 颗，单管Max含 ×${cfg.parallelImbalance} 偏流，整路按 I_load/N 独立求解再 ×N`],
     ['占空比', 'PWM 指令占空比 D', fmtBounded(cfg.dutyPct, '%'), '半桥按对称死区推导 D_hs=D-t_dead·f_sw, D_ls=1-D-t_dead·f_sw, D_dead=2·t_dead·f_sw (合计100%)'],
     ['死区时间', '死区 t_dead', fmtBounded(cfg.tdeadNs, 'ns'), 'Min 用于时序直通校验，Max 用于死区损耗与有效脉宽预算'],
     ['栅极驱动', '驱动模式 & Vgs', `${cfg.driveMode === 'CC' ? '恒流驱动' : '电压+电阻驱动'} · ${fmtBounded(cfg.vgs, 'V')}`, 'Max 通道取 Vgs_min，Min/快速开通取 Vgs_max'],
     ...(cfg.driveMode === 'CC'
       ? [
-          ['栅极驱动', '拉电流 I_source', fmtBounded(cfg.iSourceMa, 'mA'), ''],
-          ['栅极驱动', '灌电流 I_sink', fmtBounded(cfg.iSinkMa, 'mA'), ''],
+          ['栅极驱动', '拉电流 I_source', fmtBounded(cfg.iSourceMa, 'mA'), '假设 VCP 余量足够'],
+          ['栅极驱动', '灌电流 I_sink', fmtBounded(cfg.iSinkMa, 'mA'), 'min(I_sink, Vgs(t)/(Rg_int+Rg_ext))'],
           ['栅极驱动', '外置电阻 Rg_ext', fmtBounded(cfg.rgExtCC, 'Ω'), ''],
-          ['栅极驱动', '下拉内阻 R_pd', fmtBounded(cfg.rPdCC, 'Ω'), ''],
+          ['栅极驱动', '下拉内阻 R_pd', fmtBounded(cfg.rPdCC, 'Ω'), '仅关断保持时的米勒校核'],
         ]
       : [
           ['栅极驱动', '外部开通电阻 Rg_on', fmtBounded(cfg.rgOn, 'Ω'), ''],
@@ -666,8 +672,8 @@ export function buildMultiMosSweepSheets(
     fmtBounded(cfg.vgs, 'V'),
   ]);
   s1.push([
-    { v: '额定电流 I_load', s: 5 },
-    fmtBounded(cfg.iload, 'A'),
+    { v: usesRl(cfg) ? 'RL 扫描 · 按电流反求 D' : '额定电流 I_load', s: 5 },
+    usesRl(cfg) ? `${cfg.loadRMilliohm} mΩ / ${cfg.loadLUh} µH` : fmtBounded(cfg.iload, 'A'),
     { v: '扫描范围', s: 5 },
     `${currents[0] ?? 0}A ~ ${currents[currents.length - 1] ?? 0}A (${currents.length} 点)`,
   ]);

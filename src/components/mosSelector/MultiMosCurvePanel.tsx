@@ -1,3 +1,4 @@
+import { usesRl } from '../../modules/mosSelector/physics/steadyRl';
 import { useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight, FileSpreadsheet, Play } from 'lucide-react';
 import type {
@@ -370,8 +371,9 @@ export function MultiMosCurvePanel({
     return m * 1.12;
   }, [series25, series125, metricKey, tempLayout]);
 
-  const refCurrentA =
-    channel === 'min'
+  const refCurrentA = usesRl(committedCfg)
+    ? NaN
+    : channel === 'min'
       ? committedCfg.iload.min
       : channel === 'typ'
         ? committedCfg.iload.typ
@@ -404,6 +406,7 @@ export function MultiMosCurvePanel({
             多管电流 - 稳态功耗折线图对比（Tj = 25°C &amp; 125°C）
           </h2>
           <p className="text-[11.5px] text-fg-muted mt-0.5 font-mono tabular-nums">
+            {usesRl(committedCfg) && 'RL · 按平均电流反算占空比，不可达处留空。'}
             当前已计算区间：{currents[0] ?? 0}A ~ {currents[currents.length - 1] ?? 0}A（共 {currents.length} 点 · {series25.length} 颗器件）
           </p>
         </div>

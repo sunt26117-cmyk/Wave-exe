@@ -34,7 +34,14 @@ import {
   buildXlsxBytes,
   colName,
 } from './xlsxExporter';
-import { buildMosWccaSwitchingTab } from './scopePushBridge';
+import {
+  buildMosWccaSwitchingTab,
+  convertWavePacketToScopeTab,
+} from './scopePushBridge';
+import { dutyForCurrent, rlCurrent, solveRl, usesRl } from './physics/steadyRl';
+import { gateRamp } from './physics/gateRamp';
+import { captureMos, defaultWaveOptions } from './mosWaveform';
+import { buildWavePacket, dispatchWavePacket, WAVE_PUSH_EVENT } from './wavePush';
 
 test('makeTolParam computes exact Min/Typ/Max from precision percentage and clamps properly', () => {
   const p = makeTolParam(40, 10, 0);
@@ -323,31 +330,54 @@ test('buildMultiMosSweepSheets builds 4 valid XLSX sheets for 25C & 125C multi-M
   assert.ok(text.includes('4_25C与125C直通PI曲线'));
 });
 
-test('buildMosWccaSwitchingTab synthesizes monotonic Vgs/Vds/Ids/P_loss/PWM_Cmd scope traces for PWM and Static topologies', () => {
+test('buildWavePacket and convertWavePacketToScopeTab synthesize L1/L2, RL, Static, and Min/Typ/Max overlay scope tabs', () => {
   const mos = DEFAULT_DEVICES[0];
   const resPwm = evaluateDevice(mos, DEFAULT_CONFIG);
   const built = buildMosWccaSwitchingTab(mos, DEFAULT_CONFIG, resPwm, {
     channel: 'max',
+    model: 'L1',
     cycles: 3,
-    includeMillerBounce: true,
-    includePwmCmd: true,
   });
   assert.ok(built);
   assert.equal(built.tab.plotMode, 'time');
-  assert.deepEqual(built.tab.drawOrder, ['ch_vgs', 'ch_vds', 'ch_ids', 'ch_ploss', 'ch_pwm_cmd']);
-  const chVgs = built.tab.channels['ch_vgs'];
-  const chVds = built.tab.channels['ch_vds'];
-  const chIds = built.tab.channels['ch_ids'];
-  const chPloss = built.tab.channels['ch_ploss'];
-  assert.ok(chVgs.t.length >= 2400 && chVgs.t.length <= 60000);
+  assert.ok(built.tab.channels['mos_vgs_hs']);
+  assert.ok(built.tab.channels['mos_vds_hs']);
+  assert.ok(built.tab.channels['mos_id_hs']);
+  assert.ok(built.tab.channels['mos_p_hs']);
+  assert.ok(built.tab.channels['mos_p_overlap']);
+  const chVgs = built.tab.channels['mos_vgs_hs'];
+  const chVds = built.tab.channels['mos_vds_hs'];
+  const chIds = built.tab.channels['mos_id_hs'];
+  const chPhs = built.tab.channels['mos_p_hs'];
+  assert.equal(chVgs.metadata.dataProvenance, 'simulated_switching');
+  assert.equal(chVgs.metadata.timebasePolicy, 'adaptive-solver');
+  assert.equal(chVgs.metadata.gapCount, 0);
   for (let i = 1; i < chVgs.t.length; i++) {
     assert.ok(chVgs.t[i] > chVgs.t[i - 1], 'timebase must be strictly increasing');
   }
   assert.ok(chVgs.vMax > 8, 'Vgs should reach overdrive level');
   assert.ok(chVds.vMax >= DEFAULT_CONFIG.vbus.max * 0.95, 'Vds should span bus voltage');
   assert.ok(chIds.vMax >= DEFAULT_CONFIG.iload.typ * 0.9, 'Ids should reach load current');
-  assert.ok(chPloss.vMax > 10, 'Instantaneous switching power peak should exceed 10W');
+  assert.ok(chPhs.vMax > 10, 'Instantaneous switching power peak should exceed 10W');
 
+  // Min / Typ / Max overlay + L2 charge-integration model
+  const packetOverlay = buildWavePacket(mos, DEFAULT_CONFIG, {
+    ...defaultWaveOptions,
+    channel: 'typ',
+    model: 'L2',
+    cycles: 2,
+    overlay: true,
+  });
+  assert.equal(packetOverlay.runs.length, 3);
+  const builtOverlay = convertWavePacketToScopeTab(packetOverlay);
+  assert.equal(builtOverlay.summary.overlay, true);
+  assert.equal(builtOverlay.summary.model, 'L2');
+  assert.ok(builtOverlay.tab.channels['mos_min_vds_hs']);
+  assert.ok(builtOverlay.tab.channels['mos_typ_vds_hs']);
+  assert.ok(builtOverlay.tab.channels['mos_max_vds_hs']);
+  assert.equal(builtOverlay.summary.visibleTraceCount, 9);
+
+  // Static DC switch
   const staticCfg = { ...DEFAULT_CONFIG, topology: 'STATIC_SWITCH' as const, fswKhz: 0 };
   const resStatic = evaluateDevice(mos, staticCfg);
   const builtStatic = buildMosWccaSwitchingTab(mos, staticCfg, resStatic, {
@@ -357,6 +387,12 @@ test('buildMosWccaSwitchingTab synthesizes monotonic Vgs/Vds/Ids/P_loss/PWM_Cmd 
   assert.ok(builtStatic);
   assert.equal(builtStatic.summary.fswKhz, 0);
   assert.ok(builtStatic.tab.fileName.includes('DC'));
+
+  // Event dispatcher confirmation protocol
+  const target = new EventTarget();
+  assert.equal(dispatchWavePacket(target, packetOverlay), false);
+  target.addEventListener(WAVE_PUSH_EVENT, (ev) => ev.preventDefault());
+  assert.equal(dispatchWavePacket(target, packetOverlay), true);
 });
 
 test('CC gate drive accepts arbitrary >=0 mA values without 5mA floor and flags 0mA in PWM mode', () => {
@@ -880,6 +916,110 @@ test('parseImportedMosJson normalizes COSS/trr aliases, string/scalar values, an
   // Complete default device has zero missing fields
   assert.deepEqual(collectMissingDeviceFields(DEFAULT_DEVICES[0]), []);
 });
+
+test('steadyRl solves CCM and DCM periodic RL loads and inverts dutyForCurrent accurately', () => {
+  const ccmInput = {
+    resistanceOhm: 0.3,
+    inductanceH: 50e-6,
+    busV: 13.5,
+    frequencyHz: 20_000,
+    duty: 0.5,
+    bridge: true,
+    deadNs: 400,
+    switchOhm: 0.002,
+    diodeV: 0.85,
+  };
+  const ccm = solveRl(ccmInput);
+  assert.equal(ccm.idleS, 0);
+  assert.ok(ccm.valleyA > 0 && ccm.peakA > ccm.averageA && ccm.averageA > ccm.valleyA);
+  assert.ok(ccm.rmsA >= ccm.averageA);
+  // Boundary continuity: start of cycle equals valleyA
+  assert.ok(Math.abs(rlCurrent(ccm, ccm.segments[1].startS) - ccm.valleyA) < 1e-6);
+
+  // Invert duty for target average current
+  const targetA = ccm.averageA;
+  const invDuty = dutyForCurrent(ccmInput, targetA);
+  assert.ok(Math.abs(invDuty - 0.5) < 1e-4, `Expected duty ~0.5, got ${invDuty}`);
+
+  // DCM single-switch with tiny inductance reaches zero current during diode freewheel
+  const dcm = solveRl({
+    ...ccmInput,
+    bridge: false,
+    inductanceH: 2e-6,
+    duty: 0.2,
+  });
+  assert.equal(dcm.valleyA, 0);
+  assert.ok(dcm.idleS > 0);
+  assert.ok(dcm.peakA > dcm.averageA);
+});
+
+test('gateRamp matches exact analytical CC, pure RC, and mixed knee discharge physics', () => {
+  // Pure VCP boosted CC
+  const cc = gateRamp(8, 5, 10, 0.2, true);
+  assert.equal(cc.amps, 0.2);
+  assert.equal(cc.meanProgress, 0.5);
+  assert.equal(cc.meanChargeCurrent, 0.2);
+  assert.equal(cc.progress(0.4), 0.4);
+
+  // Pure resistive RC discharge from 10V to 4V through 10 Ohm
+  const rc = gateRamp(10, 4, 10, Infinity, false);
+  const expectedAmps = (10 - 4) / (10 * Math.log(10 / 4));
+  assert.ok(Math.abs(rc.amps - expectedAmps) < 1e-9);
+  assert.ok(rc.meanProgress > 0.5 && rc.meanProgress < 1);
+  assert.ok(Math.abs(rc.meanChargeCurrent - 0.7) < 1e-9);
+  assert.ok(Math.abs(rc.progress(0) - 0) < 1e-12);
+  assert.ok(Math.abs(rc.progress(1) - 1) < 1e-12);
+
+  // Mixed CC + resistive discharge with interior knee at vKnee = 0.5 A * 10 Ohm = 5V
+  const mixed = gateRamp(10, 2, 10, 0.5, false);
+  assert.ok(mixed.kneeFraction > 0 && mixed.kneeFraction < 1);
+  assert.ok(mixed.amps < 0.5 && mixed.amps > 2 / 10);
+  // Charge-average current ∫_2^10 min(0.5, v/10) dv / 8 = (0.5*5 + (25-4)/20) / 8 = 3.55 / 8
+  assert.ok(Math.abs(mixed.meanChargeCurrent - 3.55 / 8) < 1e-9);
+
+  // Discharge all the way to 0V preserves finite energy integral
+  const toZero = gateRamp(4, 0, 10, 0.2, false);
+  // vKnee = 2V: ∫_0^4 min(0.2, v/10) dv / 4 = (0.2*2 + 4/20) / 4 = 0.6 / 4 = 0.15
+  assert.ok(Math.abs(toZero.meanChargeCurrent - 0.15) < 1e-9);
+});
+
+test('WCCA RL load evaluation, P-I sweep, and RL switching waveform push integrate cleanly', () => {
+  const mos = DEFAULT_DEVICES[0];
+  const rlCfg = {
+    ...DEFAULT_CONFIG,
+    topology: 'HALF_BRIDGE_SYNC' as const,
+    bridgeSide: 'HIGH_SIDE' as const,
+    singleSwitchLoadType: 'RL' as const,
+    loadRMilliohm: 300,
+    loadLUh: 50,
+    fswKhz: 20,
+    dutyPct: makeTolParam(50, 5, 0, 100),
+    tdeadNs: makeTolParam(400, 15, 0),
+    driveMode: 'VR' as const,
+  };
+  assert.equal(usesRl(rlCfg), true);
+
+  const res = evaluateDevice(mos, rlCfg);
+  assert.equal(res.error, null);
+  assert.ok(res.min?.rl && res.typ?.rl && res.max?.rl);
+  assert.ok(res.typ.rl.peakA > res.typ.rl.valleyA);
+  assert.ok(res.min.pPwmTotal < res.typ.pPwmTotal && res.typ.pPwmTotal < res.max.pPwmTotal);
+
+  // RL sweep inverts duty for each current point
+  const { series } = runSweepForDevices(DEFAULT_DEVICES, [0], rlCfg, 5, 25, 5);
+  assert.equal(series[0].pts.length, 5);
+  assert.ok(Number.isFinite(series[0].pts[2].pwmTyp));
+
+  // RL capture & scope conversion include continuous I_load trace visible by default
+  const cap = captureMos(mos, rlCfg, { ...defaultWaveOptions, channel: 'typ', cycles: 2 });
+  assert.ok(cap.capture.traces.some((tr) => tr.name === 'I_load'));
+  const packet = buildWavePacket(mos, rlCfg, { ...defaultWaveOptions, channel: 'typ', cycles: 2, overlay: false });
+  const tabResult = convertWavePacketToScopeTab(packet);
+  assert.ok(tabResult.tab.fileName.includes('_RL_'));
+  assert.equal(tabResult.tab.channels['mos_i_load']?.visible, true);
+  assert.ok(tabResult.tab.channels['mos_i_load'].vMax > tabResult.tab.channels['mos_i_load'].vMin);
+});
+
 
 
 

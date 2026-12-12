@@ -1,3 +1,5 @@
+import type { RlCycle } from './physics/steadyRl';
+
 export type TopologyType =
   | 'THREE_PHASE_SVPWM'
   | 'HALF_BRIDGE_SYNC'
@@ -5,7 +7,7 @@ export type TopologyType =
   | 'STATIC_SWITCH';
 
 export type BridgeSide = 'HIGH_SIDE' | 'LOW_SIDE';
-export type SingleSwitchLoadType = 'INDUCTIVE' | 'RESISTIVE';
+export type SingleSwitchLoadType = 'INDUCTIVE' | 'RESISTIVE' | 'RL';
 export type DriveMode = 'CC' | 'VR';
 export type ParamSource = 'orig' | 'derived' | 'missing';
 export type VerdictStatus = 'PASS' | 'WARN' | 'FAIL' | 'N/A';
@@ -118,6 +120,8 @@ export interface OperatingConfig {
   parallelImbalance: number;
   /** 单管 PWM 负载性质：感性续流钳位 (0.5) 或 阻性负载 (1/6) */
   singleSwitchLoadType: SingleSwitchLoadType;
+  loadRMilliohm: number;
+  loadLUh: number;
   /** 单管 PWM 是否包含续流二极管反向恢复吸收 */
   singleSwitchHasQrr: boolean;
   /** 死区时间 t_dead (ns) — Min(直通校验与最小损耗) / Typ / Max(最劣功耗) */
@@ -196,6 +200,8 @@ export interface GateDriveResult {
   vgsEff: number;
   vthEff: number;
   vplEff: number;
+  /** Platform for the Vgs margin check, independent of the discharge corner. */
+  vplCheck: number;
   rgIntEff: number;
   iOnEff: number;
   iOffEff: number;
@@ -203,6 +209,10 @@ export interface GateDriveResult {
   iOnRiEff: number;
   /** 关断电流下降阶段 (Vpl -> Vth, Qgs2) 有效栅极电流 (A) */
   iOffFiEff: number;
+  /** Mean normalized drain current on each Qgs2 edge. */
+  riseWeight: number;
+  fallWeight: number;
+  sinkLimitA?: number;
   /** 开通延时阶段 (0 -> Vth, Qgs1) 有效栅极电流 (A) */
   iOnDelayEff: number;
   /** 关断延时阶段 (Vgs -> Vpl, Qover) 有效栅极电流 (A) */
@@ -265,6 +275,10 @@ export interface ChannelResult {
   gd: GateDriveResult;
   /** 单管等效负载电流（已折算并联颗数与均流系数） */
   iPerMosLoad: number;
+  rl?: RlCycle;
+  rlShare?: number;
+  /** 当前工况的分段电荷 (nC)，三相为等效值 */
+  chargeNc: { offCurrent?: number; onOver?: number; pre: number; current: number; miller: number; over: number; recovery: number };
   /** 四段开关时间与栅极延时 (ns) */
   tDelayOnNs: number;
   tDelayOffNs: number;
@@ -429,3 +443,4 @@ export interface SavedLocalProjectEntry {
   id: string;
   project: MosfetWccaProject;
 }
+

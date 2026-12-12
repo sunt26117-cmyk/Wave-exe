@@ -110,7 +110,7 @@ export function FormulaAuditSection({ mos, cfg, res }: FormulaAuditSectionProps)
         <span className="font-sans font-semibold text-fg">本通道输入：</span>
         <span>Vbus={ch.vbus}V</span>
         <span aria-hidden="true">·</span>
-        <span>I_load={ch.iloadInput}A</span>
+        <span>I_load={ch.rl ? ch.iloadInput.toFixed(3) : ch.iloadInput}A</span>
         <span aria-hidden="true">·</span>
         <span>f_sw={cfg.topology === 'STATIC_SWITCH' ? 0 : cfg.fswKhz}kHz</span>
         {showDuty && (

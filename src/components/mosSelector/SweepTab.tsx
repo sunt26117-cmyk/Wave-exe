@@ -1,3 +1,4 @@
+import { usesRl } from '../../modules/mosSelector/physics/steadyRl';
 import { useMemo, useState } from 'react';
 import { Download, Play } from 'lucide-react';
 import type { MosfetDevice, OperatingConfig, SweepSeries } from '../../modules/mosSelector/types';
@@ -176,6 +177,11 @@ export function SweepTab({
     <div className="space-y-4 min-w-0">
       {/* 扫描范围与对比器件配置 */}
       <section className="bg-elevated border border-line rounded-lg p-4 space-y-3">
+        {usesRl(committedCfg) && (
+          <p className="text-xs text-accent">
+            RL 扫描按目标平均电流反算占空比，超出可达范围或时序无效处留空。直通曲线按横轴电流计算。
+          </p>
+        )}
         <div className="flex flex-wrap items-end justify-between gap-3">
           <div className="grid grid-cols-3 gap-2.5 max-w-md w-full">
             <div className="flex flex-col gap-1">
@@ -406,7 +412,7 @@ export function SweepTab({
             })}
 
             {/* 当前设定工作电流参考竖线 */}
-            {committedCfg.iload.typ >= minX && committedCfg.iload.typ <= maxX && (
+            {!usesRl(committedCfg) && committedCfg.iload.typ >= minX && committedCfg.iload.typ <= maxX && (
               <g>
                 <line
                   x1={sx(committedCfg.iload.typ)}

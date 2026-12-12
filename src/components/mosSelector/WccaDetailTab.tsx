@@ -1,29 +1,29 @@
-import { useMemo, useState } from 'react';
-import { Activity, Calculator, Play } from 'lucide-react';
+import { useMemo } from 'react';
+import { Calculator, Play } from 'lucide-react';
 import type {
-  EvalChannel,
-  EvaluationResult,
+  GateDriveResult,
   MosfetDevice,
   OperatingConfig,
 } from '../../modules/mosSelector/types';
 import { evaluateDevice } from '../../modules/mosSelector/wccaEngine';
-import type { MosWccaPushOptions } from '../../modules/mosSelector/scopePushBridge';
+import type { WavePacket } from '../../modules/mosSelector/wavePush';
 import { fmtNum, VerdictText } from './StatusText';
 import { FormulaAuditSection } from './FormulaAuditSection';
+import { WavePushPanel } from './WavePushPanel';
 
 interface WccaDetailTabProps {
   devices: MosfetDevice[];
   activeIdx: number;
   cfg: OperatingConfig;
+  draftCfg: OperatingConfig;
   isDirty: boolean;
   onRunCompute: () => void;
   onSelectActive: (idx: number) => void;
-  onPushWaveformToScope?: (
-    mos: MosfetDevice,
-    cfg: OperatingConfig,
-    res: EvaluationResult,
-    options: MosWccaPushOptions,
-  ) => void;
+  onPushWavePacket?: (packet: WavePacket) => boolean;
+}
+
+function formatOffCurrents(gd: GateDriveResult) {
+  return [gd.iOffDelayEff, gd.iOffFiEff].map((i) => (i * 1000).toFixed(2)).join(' / ');
 }
 
 const SEGMENTS = [
@@ -39,13 +39,12 @@ export function WccaDetailTab({
   devices,
   activeIdx,
   cfg,
+  draftCfg,
   isDirty,
   onRunCompute,
   onSelectActive,
-  onPushWaveformToScope,
+  onPushWavePacket,
 }: WccaDetailTabProps) {
-  const [pushChannel, setPushChannel] = useState<EvalChannel>('max');
-  const [pushCycles, setPushCycles] = useState<number>(3);
   const mos = devices[activeIdx] || devices[0];
   const res = useMemo(() => evaluateDevice(mos, cfg), [mos, cfg]);
 
@@ -86,9 +85,6 @@ export function WccaDetailTab({
   }
 
   const maxTotalValid = Boolean(res.max && Number.isFinite(res.max.pPwmTotal) && res.max.pPwmTotal > 1e-9);
-  const activePushCh =
-    pushChannel === 'min' ? res.min : pushChannel === 'typ' ? res.typ : res.max;
-  const canPushWaveform = Boolean(onPushWaveformToScope && !res.error && activePushCh);
 
   return (
     <div className="space-y-4 min-w-0">
@@ -149,84 +145,14 @@ export function WccaDetailTab({
           </div>
         </div>
 
-        {/* WCCA 开关波形 Push 至示波器主页 */}
-        {onPushWaveformToScope && (
-          <div className="pt-3 border-t border-line flex flex-wrap items-center justify-between gap-3">
-            <div className="min-w-0">
-              <div className="text-xs font-semibold text-fg flex items-center gap-1.5">
-                <Activity className="w-3.5 h-3.5 text-accent shrink-0" aria-hidden="true" />
-                <span>推送 WCCA 开关过程波形至示波器主页</span>
-              </div>
-              <div className="text-[11px] font-mono text-fg-muted mt-0.5 tabular-nums">
-                {activePushCh
-                  ? `合成 Vgs / Vds / Ids / P_loss / PWM_Cmd · t_ri=${fmtNum(activePushCh.tRiNs, 1)}ns · t_fv=${fmtNum(activePushCh.tFvNs, 1)}ns · t_rv=${fmtNum(activePushCh.tRvNs, 1)}ns · t_fi=${fmtNum(activePushCh.tFiNs, 1)}ns · Vpl=${fmtNum(activePushCh.gd.vplEff, 2)}V`
-                  : '当前工况存在求解错误，修正参数后可推送开关波形至示波器'}
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
-              <div
-                role="group"
-                aria-label="选择推送 WCCA 通道"
-                className="flex items-center p-0.5 bg-well rounded-md border border-line"
-              >
-                {(
-                  [
-                    ['min', 'Min'],
-                    ['typ', 'Typ'],
-                    ['max', 'Max 最劣'],
-                  ] as const
-                ).map(([k, label]) => (
-                  <button
-                    key={k}
-                    type="button"
-                    aria-pressed={pushChannel === k}
-                    onClick={() => setPushChannel(k)}
-                    className={`px-2 py-1 text-[11px] font-medium rounded-xs transition-colors whitespace-nowrap cursor-pointer ${
-                      pushChannel === k
-                        ? 'bg-elevated text-fg shadow-xs font-semibold'
-                        : 'text-fg-secondary hover:text-fg'
-                    }`}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-
-              {cfg.topology !== 'STATIC_SWITCH' && (
-                <select
-                  aria-label="推送开关周期数"
-                  value={pushCycles}
-                  onChange={(e) => setPushCycles(parseInt(e.target.value, 10) || 3)}
-                  className="rounded-md border border-line-strong bg-elevated px-2 py-1 font-mono text-[11px] text-fg focus:border-accent focus:outline-none cursor-pointer"
-                >
-                  <option value={2}>2 周期</option>
-                  <option value={3}>3 周期</option>
-                  <option value={5}>5 周期</option>
-                </select>
-              )}
-
-              <button
-                id="mosWccaPushWaveformBtn"
-                type="button"
-                disabled={!canPushWaveform}
-                onClick={() => {
-                  if (!canPushWaveform || !onPushWaveformToScope) return;
-                  onPushWaveformToScope(mos, cfg, res, {
-                    channel: pushChannel,
-                    cycles: pushCycles,
-                    includeMillerBounce: true,
-                    includePwmCmd: true,
-                  });
-                }}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-accent hover:bg-accent-hover disabled:opacity-50 text-accent-fg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <Activity className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>Push 波形至示波器</span>
-              </button>
-            </div>
-          </div>
-        )}
+        {/* WCCA L1/L2 开关波形推送至示波器主页 */}
+        <WavePushPanel
+          device={mos}
+          cfg={draftCfg}
+          dirty={isDirty}
+          onCompute={onRunCompute}
+          onPushWavePacket={onPushWavePacket}
+        />
       </section>
 
       {/* WCCA 告警条 */}
@@ -252,6 +178,64 @@ export function WccaDetailTab({
 
       {res.error || !res.min || !res.typ || !res.max || !res.st || !res.derating ? null : (
         <>
+          {res.typ.rl && (
+            <section className="bg-elevated border border-line rounded-lg overflow-hidden">
+              <div className="px-4 py-3 border-b border-line flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold text-fg">RL 周期稳态 · 整路负载电流</h2>
+                <span className="font-mono text-xs text-accent">
+                  R {cfg.loadRMilliohm} mΩ · L {cfg.loadLUh} µH · {cfg.fswKhz} kHz
+                </span>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full whitespace-nowrap text-xs text-right tabular-nums">
+                  <thead className="bg-panel border-b border-line text-fg-secondary">
+                    <tr>
+                      {['工况', '指令 D', '谷值 A', '平均 A', '峰值 A', '纹波 p-p A', 'RMS A', '状态'].map((h) => (
+                        <th className="px-3 py-2 font-medium" key={h}>
+                          {h}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-line font-mono">
+                    {[res.min, res.typ, res.max].map((ch) => {
+                      const rl = ch.rl!;
+                      return (
+                        <tr
+                          className={
+                            ch.channel === 'typ'
+                              ? 'bg-accent/10 font-semibold text-fg'
+                              : 'text-fg-secondary'
+                          }
+                          key={ch.channel}
+                        >
+                          <td className="px-3 py-2 capitalize">{ch.channel}</td>
+                          <td className="px-3">{ch.dutyUsedPct.toFixed(2)}%</td>
+                          {[rl.valleyA, rl.averageA, rl.peakA, rl.peakA - rl.valleyA, rl.rmsA].map((v, i) => (
+                            <td className="px-3" key={i}>
+                              {fmtNum(v, 3)}
+                            </td>
+                          ))}
+                          <td className="px-3 font-sans">
+                            {ch.pwmTimingStatus === 'FAIL'
+                              ? '时序无效'
+                              : !ch.hasPwmEdges
+                                ? '静态'
+                                : rl.idleS > 0
+                                  ? '断续'
+                                  : '连续'}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+              <p className="px-4 py-2 text-[11.5px] text-fg-muted border-t border-line bg-panel/60">
+                按理想 PWM 窗口求解，R、L 固定。开通取谷值，关断取峰值。并联按整路电流分摊，100% 直通按同一负载重新求流。Min / Max 按损耗选择占空比。
+              </p>
+            </section>
+          )}
           {/* 3 核心功耗 KPI 卡片（Min / Typ / Max 全三值展示） */}
           <section className="bg-elevated border border-line rounded-lg p-4 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line pb-2">
@@ -311,7 +295,9 @@ export function WccaDetailTab({
                   <span className="text-xs font-normal text-fg-muted ml-1">W</span>
                 </div>
                 <div className="mt-1 text-[11px] text-fg-muted">
-                  用于评估预驱 IC 供电与温升（非 MOS 结内全额）
+                  {cfg.driveMode === 'CC'
+                    ? 'Qg·Vgs·f 估算，不含 VCP 供电损耗'
+                    : '用于评估预驱 IC 供电与温升（非 MOS 结内全额）'}
                 </div>
               </div>
             </div>
@@ -486,11 +472,19 @@ export function WccaDetailTab({
                         isMeta: true,
                       },
                       {
-                        label: '有效驱动电流 Ig_on / Ig_off (mA)',
+                        label: '米勒平台 Ig_on / Ig_off (mA)',
                         vMin: `${(res.min.gd.iOnEff * 1000).toFixed(2)} / ${(res.min.gd.iOffEff * 1000).toFixed(2)}`,
                         vTyp: `${(res.typ.gd.iOnEff * 1000).toFixed(2)} / ${(res.typ.gd.iOffEff * 1000).toFixed(2)}`,
                         vMax: `${(res.max.gd.iOnEff * 1000).toFixed(2)} / ${(res.max.gd.iOffEff * 1000).toFixed(2)}`,
                         vRef: '米勒平台有效电流',
+                        isMeta: true,
+                      },
+                      {
+                        label: '关断等效电流 延时 / Id 下降 (mA)',
+                        vMin: formatOffCurrents(res.min.gd),
+                        vTyp: formatOffCurrents(res.typ.gd),
+                        vMax: formatOffCurrents(res.max.gd),
+                        vRef: '按分段电荷与时间折算',
                         isMeta: true,
                       },
                     ] as {
@@ -554,7 +548,7 @@ export function WccaDetailTab({
             </div>
             <div className="px-4 py-2.5 bg-panel border-t border-line text-xs text-fg-secondary font-mono">
               {cfg.driveMode === 'CC'
-                ? `恒流驱动有效电流 (Max通道)：Ig_on_eff = ${(res.max.gd.iOnEff * 1000).toFixed(2)} mA${res.max.gd.clampedOn ? ' [受Rg物理钳位]' : ''} · Ig_off_eff = ${(res.max.gd.iOffEff * 1000).toFixed(2)} mA${res.max.gd.clampedOff ? ' [受Rg物理钳位]' : ''}`
+                ? `Max · VCP 恒流充电 ${fmtNum(res.max.gd.iOnEff * 1000, 2)} mA · 放电 Rg = ${fmtNum(res.max.gd.rTotOff, 3)} Ω，Vgs 低于 ${fmtNum((res.max.gd.sinkLimitA ?? 0) * res.max.gd.rTotOff, 3)} V 后按 Vgs/Rg 放电 · 平台 ${fmtNum(res.max.gd.iOffEff * 1000, 2)} mA（${res.max.gd.clampedOff ? '电阻限流' : '恒流'}）`
                 : `电阻驱动总环路阻值 (Max通道)：Rtot_on = ${res.max.gd.rTotOn.toFixed(2)} Ω · Rtot_off = ${res.max.gd.rTotOff.toFixed(2)} Ω`}
             </div>
           </section>
@@ -610,10 +604,10 @@ export function WccaDetailTab({
                       Vgs_min = {res.max.gd.vgsEff.toFixed(2)} V
                     </td>
                     <td className="py-2.5 px-3 text-right font-mono tabular-nums">
-                      Vpl_max = {res.max.gd.vplEff.toFixed(2)} V
+                      Vpl_max = {res.max.gd.vplCheck.toFixed(2)} V
                     </td>
                     <td className="py-2.5 px-3 text-right font-mono font-semibold tabular-nums">
-                      {(res.max.gd.vgsEff - res.max.gd.vplEff).toFixed(2)} V
+                      {(res.max.gd.vgsEff - res.max.gd.vplCheck).toFixed(2)} V
                     </td>
                     <td className="py-2.5 px-3 text-center">
                       <VerdictText status={res.derating.vgsStatus} compact />

@@ -1,3 +1,4 @@
+import { usesRl } from '../../modules/mosSelector/physics/steadyRl';
 import { useMemo, useState } from 'react';
 import { ArrowUpDown, ExternalLink } from 'lucide-react';
 import type { DualTempSweepResult, MosfetDevice, OperatingConfig } from '../../modules/mosSelector/types';
@@ -134,7 +135,7 @@ export function CompareTab({
     if (!bestPwm || !bestBypass || bestPwm.idx === bestBypass.idx || cfg.topology === 'STATIC_SWITCH') {
       return null;
     }
-    const maxI = Math.max(120, cfg.iload.max * 2.5);
+    const maxI = Math.max(120, (usesRl(cfg) ? bestPwm.res.max!.iloadInput : cfg.iload.max) * 2.5);
     const { series } = runSweepForDevices(
       devices,
       [bestPwm.idx, bestBypass.idx],
@@ -184,7 +185,12 @@ export function CompareTab({
               <span aria-hidden="true">·</span>
               <span>稳态 Vbus {cfg.vbus.min}/{cfg.vbus.typ}/{cfg.vbus.max}V</span>
               <span aria-hidden="true">·</span>
-              <span>I={cfg.iload.min}/{cfg.iload.typ}/{cfg.iload.max}A{cfg.parallelCount > 1 ? ` (${cfg.parallelCount}颗并联)` : ''}</span>
+              <span>
+                {usesRl(cfg)
+                  ? `RL · ${cfg.loadRMilliohm} mΩ / ${cfg.loadLUh} µH`
+                  : `I=${cfg.iload.min}/${cfg.iload.typ}/${cfg.iload.max}A`}
+                {cfg.parallelCount > 1 ? ` (${cfg.parallelCount}颗并联)` : ''}
+              </span>
               <span aria-hidden="true">·</span>
               <span>fsw={cfg.topology === 'STATIC_SWITCH' ? 0 : cfg.fswKhz}kHz</span>
               <span aria-hidden="true">·</span>
@@ -511,7 +517,7 @@ export function CompareTab({
                           </div>
                         ) : (
                           <div className="text-[10.5px] text-fg-muted font-mono mt-0.5">
-                            Vpl {fmtNum(res.max.gd.vplEff, 1)}V
+                            Vpl_max {fmtNum(res.max.gd.vplCheck, 1)}V
                           </div>
                         )}
                       </td>

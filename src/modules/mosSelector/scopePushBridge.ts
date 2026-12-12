@@ -1,26 +1,31 @@
 /**
- * MOSFET WCCA -> WAVE-Test Pro Oscilloscope Switching Waveform Synthesizer & Bridge
- * Synthesizes physically consistent piecewise-linear Vgs(t), Vds(t), Ids(t), P_loss(t),
- * and PWM_Cmd(t) traces directly from evaluated WCCA channel timing/drive/loss parameters
- * and packages them into a lossless in-memory TabState for immediate Oscilloscope inspection.
+ * MOSFET WCCA WavePacket -> WAVE-Test Pro Oscilloscope Bridge
+ * Converts high-precision L1 (WCCA timing) and L2 (charge-integration) WavePackets
+ * from the MOS Selector waveform engine into lossless in-memory WAVE-Test Pro TabStates
+ * with full adaptive-solver / measured-clock metadata, RL load current traces,
+ * reverse-recovery spikes, and Min / Typ / Max corner overlay support.
  */
 
-import type { TabState, WaveformChannel } from '../../types/models';
+import type { SamplingMetadata, TabState, WaveformChannel } from '../../types/models';
 import { analyzeSamplingQuality } from '../qualityCheck';
 import { getRawPaletteColor, getSavedThemeId } from '../themeManager';
 import type {
-  ChannelResult,
   EvalChannel,
   EvaluationResult,
   MosfetDevice,
   OperatingConfig,
 } from './types';
+import { defaultWaveOptions } from './mosWaveform';
+import { buildWavePacket, type PushOptions, type WavePacket, type WavePacketRun } from './wavePush';
 
 export interface MosWccaPushOptions {
   channel: EvalChannel;
+  model?: 'L1' | 'L2';
   cycles?: number;
-  includeMillerBounce?: boolean;
-  includePwmCmd?: boolean;
+  rateHz?: number;
+  angleDeg?: number;
+  recovery?: boolean;
+  overlay?: boolean;
 }
 
 export interface MosWccaPushBuildResult {
@@ -28,14 +33,64 @@ export interface MosWccaPushBuildResult {
   summary: {
     partNumber: string;
     cornerLabel: string;
+    model: 'L1' | 'L2';
+    overlay: boolean;
+    traceCount: number;
+    visibleTraceCount: number;
     sampleCount: number;
-    fsHz: number;
+    fsHz: number | null;
     durationUs: number;
     fswKhz: number;
     vbusV: number;
     iPeakA: number;
     pAvgEstW: number;
+    overlapW: number;
+    referenceOverlapW: number;
   };
+}
+
+const POWER_SIGNALS = new Set(['P_HS', 'P_LS', 'P_overlap']);
+
+function isDefaultVisibleSignal(
+  sigName: string,
+  packet: WavePacket,
+  run: WavePacketRun,
+): boolean {
+  const isLowSide = packet.side === 'LOW_SIDE';
+  if (packet.options.overlay) {
+    return isLowSide
+      ? sigName === 'Vgs_LS' || sigName === 'Vds_LS' || sigName === 'Id_LS'
+      : sigName === 'Vgs_HS' || sigName === 'Vds_HS' || sigName === 'Id_HS';
+  }
+
+  const hasRl = Boolean(run.reference.rl);
+  const hasRr = Boolean(packet.options.recovery && run.capture.audit.recoveryNc > 0);
+  if (isLowSide) {
+    if (
+      sigName === 'Vgs_LS' ||
+      sigName === 'Vds_LS' ||
+      sigName === 'Id_LS' ||
+      sigName === 'P_LS' ||
+      sigName === 'P_overlap'
+    ) {
+      return true;
+    }
+    if (hasRl && sigName === 'I_load') return true;
+    return false;
+  }
+
+  if (
+    sigName === 'Vgs_HS' ||
+    sigName === 'Vds_HS' ||
+    sigName === 'Id_HS' ||
+    sigName === 'P_HS' ||
+    sigName === 'P_overlap'
+  ) {
+    return true;
+  }
+  if (hasRl && sigName === 'I_load') return true;
+  if (hasRr && sigName === 'I_rr') return true;
+  return false;
 }
 
 function makeScopeChannel(
@@ -45,14 +100,17 @@ function makeScopeChannel(
   color: string,
   t: Float64Array,
   v: Float32Array,
-  fs: number,
-  dt: number,
-  meta: ReturnType<typeof analyzeSamplingQuality>,
+  fs: number | null,
+  dt: number | null,
+  meta: SamplingMetadata,
+  visible: boolean,
   options?: {
     isMath?: boolean;
     badgeText?: string;
     expr?: string;
-  }
+    stepLabel?: string;
+    runIndex?: number;
+  },
 ): WaveformChannel {
   let mn = Infinity;
   let mx = -Infinity;
@@ -81,429 +139,166 @@ function makeScopeChannel(
     color,
     t,
     v,
-    visible: true,
+    visible,
     vMin: mn,
     vMax: mx,
     coupling: 'DC',
     inverted: false,
     isMath: options?.isMath ?? false,
     channelKind: options?.isMath ? 'computed' : 'raw',
-    derivedKind: options?.isMath ? 'math' : undefined,
+    derivedKind: options?.isMath ? 'power' : undefined,
     derivedBadge: options?.badgeText,
     mathExpression: options?.expr,
+    ltspiceStepLabel: options?.stepLabel,
+    ltspiceRunIndex: options?.runIndex,
     sourceChannelIds: [],
     fs,
     dt,
     metadata: {
       ...meta,
       gapIndices: [...meta.gapIndices],
-      signalNanCount: 0,
-      dataProvenance: 'simulated_switching',
-      sourceModel: 'mos_wcca_piecewise_switching_v1',
     },
   };
 }
 
-function safePositive(v: number, fallback: number): number {
-  return Number.isFinite(v) && v > 0 ? v : fallback;
-}
-
-function lerp(a: number, b: number, u: number): number {
-  const c = u < 0 ? 0 : u > 1 ? 1 : u;
-  return a + (b - a) * c;
-}
-
 /**
- * Evaluates a single switching cycle at local phase time `tau` in [0, periodSec).
- * Models:
- * - Turn-on: td_on (0 -> Vth), t_ri (Ids 0 -> I_mos, Vgs Vth -> Vpl),
- *            t_fv (Vds Vbus -> Vds_on, Vgs held at Miller plateau Vpl + optional Qrr spike),
- *            post-Miller gate overdrive Vpl -> Vgs_eff
- * - ON conduction: Vgs = Vgs_eff, Vds = I_mos * Rds(on), Ids = I_mos
- * - Turn-off: td_off (Vgs_eff -> Vpl), t_rv (Vds Vds_on -> Vbus, Vgs held at Vpl),
- *             t_fi (Ids I_mos -> 0, Vgs Vpl -> Vth), tail discharge (Vth -> 0)
- * - Dead-time body diode conduction (for sync bridge / SVPWM freewheeling)
- * - Optional complementary-switch dv/dt Miller bounce peaking at `vMiller`
+ * Converts a MOS Selector `WavePacket` (single corner or Min/Typ/Max overlay)
+ * into a lossless WAVE-Test Pro `TabState` ready for immediate Oscilloscope rendering.
  */
-function sampleSwitchingInstant(
-  tau: number,
-  periodSec: number,
-  ch: ChannelResult,
-  cfg: OperatingConfig,
-  res: EvaluationResult,
-  includeMillerBounce: boolean
-): { vgs: number; vds: number; ids: number; pwmCmd: number } {
-  const vbus = safePositive(ch.vbus, 12);
-  const iMos = Math.max(0, Number.isFinite(ch.iPerMosLoad) ? ch.iPerMosLoad : 0);
-  const rdsOhm = Math.max(1e-5, Number.isFinite(ch.rdsOhm) ? ch.rdsOhm : 0.005);
-  const vdsOn = iMos * rdsOhm;
-  const vsd = safePositive(ch.vsdTj, 0.85);
-  const vgsEff = safePositive(ch.gd.vgsEff, 10);
-  const vth = Math.min(vgsEff * 0.65, safePositive(ch.gd.vthEff, 2.5));
-  const vpl = Math.min(vgsEff * 0.92, Math.max(vth + 0.15, safePositive(ch.gd.vplEff, 4.5)));
-
-  // Static switch or 0% / 100% duty without PWM edges: synthesize a clean startup transient + steady state
-  const isStatic =
-    cfg.topology === 'STATIC_SWITCH' ||
-    !ch.hasPwmEdges ||
-    !(cfg.fswKhz > 0);
-
-  if (isStatic) {
-    const tdOn = safePositive(ch.tDelayOnNs, 25) * 1e-9;
-    const tRi = safePositive(ch.tRiNs, 40) * 1e-9;
-    const tFv = safePositive(ch.tFvNs, 60) * 1e-9;
-    const tOver = Math.max(tdOn * 0.8, 25e-9);
-    const tStart = periodSec * 0.12;
-    const dutyOn = ch.dutyEffPct > 1 || cfg.topology === 'STATIC_SWITCH';
-
-    if (!dutyOn) {
-      return { vgs: 0, vds: vbus, ids: 0, pwmCmd: 0 };
-    }
-    if (tau < tStart) {
-      return { vgs: 0, vds: vbus, ids: 0, pwmCmd: 0 };
-    }
-    const dt = tau - tStart;
-    if (dt < tdOn) {
-      return { vgs: lerp(0, vth, dt / tdOn), vds: vbus, ids: 0, pwmCmd: vgsEff };
-    }
-    if (dt < tdOn + tRi) {
-      const u = (dt - tdOn) / tRi;
-      return {
-        vgs: lerp(vth, vpl, u),
-        vds: vbus,
-        ids: lerp(0, iMos, u),
-        pwmCmd: vgsEff,
-      };
-    }
-    if (dt < tdOn + tRi + tFv) {
-      const u = (dt - tdOn - tRi) / tFv;
-      return {
-        vgs: vpl,
-        vds: lerp(vbus, vdsOn, u),
-        ids: iMos,
-        pwmCmd: vgsEff,
-      };
-    }
-    if (dt < tdOn + tRi + tFv + tOver) {
-      const u = (dt - tdOn - tRi - tFv) / tOver;
-      return { vgs: lerp(vpl, vgsEff, u), vds: vdsOn, ids: iMos, pwmCmd: vgsEff };
-    }
-    return { vgs: vgsEff, vds: vdsOn, ids: iMos, pwmCmd: vgsEff };
-  }
-
-  const tdOn = safePositive(ch.tDelayOnNs, 15) * 1e-9;
-  const tRi = safePositive(ch.tRiNs, 15) * 1e-9;
-  const tFv = safePositive(ch.tFvNs, 25) * 1e-9;
-  const tdOff = safePositive(ch.tDelayOffNs, 25) * 1e-9;
-  const tRv = safePositive(ch.tRvNs, 25) * 1e-9;
-  const tFi = safePositive(ch.tFiNs, 15) * 1e-9;
-  const tOverOn = Math.max(tdOn * 0.9, 12e-9);
-  const tTailOff = Math.max(tFi * 0.9, 12e-9);
-
-  const isResistive =
-    cfg.topology === 'SINGLE_SWITCH' && cfg.singleSwitchLoadType === 'RESISTIVE';
-  const hasFreewheelBodyDiode =
-    (cfg.topology === 'HALF_BRIDGE_SYNC' && cfg.bridgeSide === 'LOW_SIDE') ||
-    cfg.topology === 'THREE_PHASE_SVPWM';
-  const tDead = Math.max(0, (Number.isFinite(ch.tdeadUsedNs) ? ch.tdeadUsedNs : 0) * 1e-9);
-
-  const dutyFrac = Math.max(0.02, Math.min(0.98, ch.dutyEffPct / 100));
-  const cmdLeadMargin = Math.max(periodSec * 0.08, tDead + 40e-9);
-  const tCmdOn = Math.min(cmdLeadMargin, periodSec * 0.2);
-  const rawOnDur = periodSec * dutyFrac;
-  const minOnDur = tdOn + tRi + tFv + 5e-9;
-  const maxOnDur = Math.max(minOnDur, periodSec - tCmdOn - tdOff - tRv - tFi - tTailOff - 5e-9);
-  const onDur = Math.max(minOnDur, Math.min(maxOnDur, rawOnDur));
-  const tCmdOff = tCmdOn + onDur;
-
-  // Estimate reverse recovery current spike amplitude from WCCA P_rr (when applicable)
-  const hasQrr =
-    ch.parts.pRr > 1e-6 &&
-    !(cfg.topology === 'HALF_BRIDGE_SYNC' && cfg.bridgeSide === 'LOW_SIDE') &&
-    !isResistive;
-  const fswHz = Math.max(1, cfg.fswKhz * 1e3);
-  const qrrApproxC = hasQrr ? ch.parts.pRr / (vbus * fswHz) : 0;
-  const tRrDur = Math.max(tFv * 0.45, Math.min(tFv * 0.95, 35e-9));
-  const iRrPeak = hasQrr && tRrDur > 0 ? Math.min(iMos * 1.4, (2 * qrrApproxC) / tRrDur) : 0;
-
-  const pwmCmd = tau >= tCmdOn && tau < tCmdOff ? vgsEff : 0;
-
-  // 1) Pre-command OFF interval (with optional dead-time body diode freewheeling right before turn-on)
-  if (tau < tCmdOn) {
-    const inPreDead = hasFreewheelBodyDiode && tDead > 0 && tau >= tCmdOn - tDead;
-    if (inPreDead) {
-      return { vgs: 0, vds: -vsd, ids: -iMos, pwmCmd };
-    }
-    return { vgs: 0, vds: vbus, ids: 0, pwmCmd };
-  }
-
-  // 2) Turn-on delay: 0 -> Vth
-  const dtOn = tau - tCmdOn;
-  if (dtOn < tdOn) {
-    const inPreDead = hasFreewheelBodyDiode && tDead > 0 && dtOn < tDead * 0.2;
-    return {
-      vgs: lerp(0, vth, dtOn / tdOn),
-      vds: inPreDead ? -vsd : vbus,
-      ids: inPreDead ? -iMos : 0,
-      pwmCmd,
-    };
-  }
-
-  // 3) Current rise (t_ri) + Voltage fall (t_fv)
-  if (isResistive) {
-    const tSwOn = Math.max(tRi + tFv, 1e-9);
-    if (dtOn < tdOn + tSwOn) {
-      const u = (dtOn - tdOn) / tSwOn;
-      return {
-        vgs: u < 0.35 ? lerp(vth, vpl, u / 0.35) : vpl,
-        vds: lerp(vbus, vdsOn, u),
-        ids: lerp(0, iMos, u),
-        pwmCmd,
-      };
-    }
-  } else {
-    if (dtOn < tdOn + tRi) {
-      const u = (dtOn - tdOn) / tRi;
-      return {
-        vgs: lerp(vth, vpl, u),
-        vds: vbus,
-        ids: lerp(0, iMos, u),
-        pwmCmd,
-      };
-    }
-    if (dtOn < tdOn + tRi + tFv) {
-      const dtFv = dtOn - tdOn - tRi;
-      const u = dtFv / tFv;
-      let rrBump = 0;
-      if (iRrPeak > 0 && dtFv < tRrDur) {
-        const rrPhase = dtFv / tRrDur;
-        rrBump = rrPhase < 0.35 ? iRrPeak * (rrPhase / 0.35) : iRrPeak * ((1 - rrPhase) / 0.65);
-      }
-      return {
-        vgs: vpl,
-        vds: lerp(vbus, vdsOn, u),
-        ids: iMos + rrBump,
-        pwmCmd,
-      };
-    }
-  }
-
-  // 4) Post-Miller overdrive & Steady ON conduction
-  if (tau < tCmdOff) {
-    const dtOver = dtOn - (tdOn + tRi + tFv);
-    const vgs = dtOver < tOverOn ? lerp(vpl, vgsEff, dtOver / tOverOn) : vgsEff;
-    return { vgs, vds: vdsOn, ids: iMos, pwmCmd };
-  }
-
-  // 5) Turn-off delay: Vgs_eff -> Vpl
-  const dtOff = tau - tCmdOff;
-  if (dtOff < tdOff) {
-    return {
-      vgs: lerp(vgsEff, vpl, dtOff / tdOff),
-      vds: vdsOn,
-      ids: iMos,
-      pwmCmd,
-    };
-  }
-
-  // 6) Voltage rise (t_rv) + Current fall (t_fi)
-  if (isResistive) {
-    const tSwOff = Math.max(tRv + tFi, 1e-9);
-    if (dtOff < tdOff + tSwOff) {
-      const u = (dtOff - tdOff) / tSwOff;
-      return {
-        vgs: u < 0.65 ? vpl : lerp(vpl, vth, (u - 0.65) / 0.35),
-        vds: lerp(vdsOn, vbus, u),
-        ids: lerp(iMos, 0, u),
-        pwmCmd,
-      };
-    }
-  } else {
-    if (dtOff < tdOff + tRv) {
-      const u = (dtOff - tdOff) / tRv;
-      return {
-        vgs: vpl,
-        vds: lerp(vdsOn, vbus, u),
-        ids: iMos,
-        pwmCmd,
-      };
-    }
-    if (dtOff < tdOff + tRv + tFi) {
-      const u = (dtOff - tdOff - tRv) / tFi;
-      return {
-        vgs: lerp(vpl, vth, u),
-        vds: vbus,
-        ids: lerp(iMos, 0, u),
-        pwmCmd,
-      };
-    }
-  }
-
-  // 7) Gate tail discharge (Vth -> 0)
-  const tAfterFi = dtOff - (tdOff + tRv + tFi);
-  if (tAfterFi < tTailOff) {
-    return {
-      vgs: lerp(vth, 0, tAfterFi / tTailOff),
-      vds: vbus,
-      ids: 0,
-      pwmCmd,
-    };
-  }
-
-  // 8) Post-turn-off dead time & parasitic Miller dv/dt bump when complementary switch turns on
-  const inPostDead = hasFreewheelBodyDiode && tDead > 0 && tAfterFi < tTailOff + tDead;
-  if (inPostDead) {
-    return { vgs: 0, vds: -vsd, ids: -iMos, pwmCmd };
-  }
-
-  let vgsOff = 0;
-  if (
-    includeMillerBounce &&
-    res.st &&
-    res.st.applicable &&
-    Number.isFinite(res.st.vMiller) &&
-    res.st.vMiller > 0.02
-  ) {
-    const tCompOn = tTailOff + Math.max(tDead, 30e-9);
-    const bumpWidth = Math.max(safePositive(res.st.tVfMinNs, 15) * 1e-9 * 2.5, 25e-9);
-    if (tAfterFi >= tCompOn && tAfterFi < tCompOn + bumpWidth) {
-      const u = (tAfterFi - tCompOn) / bumpWidth;
-      vgsOff = u < 0.3 ? res.st.vMiller * (u / 0.3) : res.st.vMiller * ((1 - u) / 0.7);
-    }
-  }
-
-  return { vgs: vgsOff, vds: vbus, ids: 0, pwmCmd };
-}
-
-/**
- * Builds a complete, lossless WAVE-Test Pro `TabState` containing synchronized MOSFET switching
- * waveforms (`Vgs`, `Vds`, `Ids`, `P_loss`, and optional `PWM_Cmd`) from a WCCA evaluation result.
- */
-export function buildMosWccaSwitchingTab(
-  mos: MosfetDevice,
-  cfg: OperatingConfig,
-  res: EvaluationResult,
-  options: MosWccaPushOptions
-): MosWccaPushBuildResult | null {
-  const ch =
-    options.channel === 'min'
-      ? res.min
-      : options.channel === 'typ'
-        ? res.typ
-        : res.max;
-  if (!ch || res.error) return null;
-
-  const isStatic = cfg.topology === 'STATIC_SWITCH' || !ch.hasPwmEdges || !(cfg.fswKhz > 0);
-  const cycles = isStatic ? 1 : Math.max(1, Math.min(8, Math.round(options.cycles ?? 3)));
-  const fswKhz = isStatic ? 0 : Math.max(0.1, cfg.fswKhz);
-  const periodSec = isStatic
-    ? Math.max(
-        5e-6,
-        (safePositive(ch.tDelayOnNs, 25) + safePositive(ch.tRiNs, 40) + safePositive(ch.tFvNs, 60)) *
-          1e-9 *
-          12
-      )
-    : 1 / (fswKhz * 1e3);
-
-  const totalDurationSec = periodSec * cycles;
-
-  // Choose uniform sampling step `dt` so the sharpest switching edge has crisp multi-point resolution
-  // while keeping total sample count strictly within [2000, 60000] for instant WebGL2/FFT responsiveness.
-  const fastestEdgeSec = Math.min(
-    safePositive(ch.tRiNs, 20) * 1e-9,
-    safePositive(ch.tFvNs, 25) * 1e-9,
-    safePositive(ch.tRvNs, 25) * 1e-9,
-    safePositive(ch.tFiNs, 20) * 1e-9
-  );
-  const idealDt = Math.max(fastestEdgeSec / 6, 0.5e-9);
-  const rawCount = Math.round(totalDurationSec / idealDt);
-  const n = Math.max(2400, Math.min(60000, rawCount));
-  const dt = totalDurationSec / (n - 1);
-  const fs = 1 / dt;
-
-  const t = new Float64Array(n);
-  const vgs = new Float32Array(n);
-  const vds = new Float32Array(n);
-  const ids = new Float32Array(n);
-  const pLoss = new Float32Array(n);
-  const includePwmCmd = options.includePwmCmd ?? true;
-  const pwmCmd = includePwmCmd ? new Float32Array(n) : null;
-  const includeMillerBounce = options.includeMillerBounce ?? true;
-
-  let pSum = 0;
-  let iPeakA = 0;
-  for (let i = 0; i < n; i++) {
-    const ti = i * dt;
-    t[i] = ti;
-    const tau = isStatic ? ti : ti % periodSec;
-    const sample = sampleSwitchingInstant(tau, periodSec, ch, cfg, res, includeMillerBounce);
-    vgs[i] = sample.vgs;
-    vds[i] = sample.vds;
-    ids[i] = sample.ids;
-    const pInst = Math.max(0, sample.vds * sample.ids);
-    pLoss[i] = pInst;
-    pSum += pInst;
-    if (Math.abs(sample.ids) > iPeakA) iPeakA = Math.abs(sample.ids);
-    if (pwmCmd) pwmCmd[i] = sample.pwmCmd;
-  }
-
-  const meta = analyzeSamplingQuality(t);
+export function convertWavePacketToScopeTab(packet: WavePacket): MosWccaPushBuildResult {
   const themeId = getSavedThemeId();
-  const cVgs = getRawPaletteColor(themeId, 0);
-  const cVds = getRawPaletteColor(themeId, 1);
-  const cIds = getRawPaletteColor(themeId, 2);
-  const cPloss = getRawPaletteColor(themeId, 3);
-  const cCmd = getRawPaletteColor(themeId, 4);
+  const isOverlay = packet.options.overlay && packet.runs.length > 1;
+  const primaryRun =
+    packet.runs.find((r) => r.channel === packet.options.channel) ?? packet.runs[0];
 
-  const cornerTag = options.channel.toUpperCase();
-  const cornerLabel =
-    options.channel === 'max' ? 'Max 最劣' : options.channel === 'typ' ? 'Typ 典型' : 'Min 最小';
-  const part = mos.meta.part_number || 'MOSFET';
+  const channels: Record<string, WaveformChannel> = {};
+  const drawOrder: string[] = [];
 
-  const chVgs = makeScopeChannel('ch_vgs', `Vgs (${part})`, 'V', cVgs, t, vgs, fs, dt, meta);
-  const chVds = makeScopeChannel('ch_vds', `Vds (${part})`, 'V', cVds, t, vds, fs, dt, meta);
-  const chIds = makeScopeChannel('ch_ids', `Ids (${part})`, 'A', cIds, t, ids, fs, dt, meta);
-  const chPloss = makeScopeChannel('ch_ploss', `P_loss (${part})`, 'W', cPloss, t, pLoss, fs, dt, meta, {
-    isMath: true,
-    badgeText: 'WCCA',
-    expr: 'Vds(t) * Ids(t)',
+  let colorIdx = 0;
+  let maxSampleCount = 0;
+  let visibleTraceCount = 0;
+
+  packet.runs.forEach((run, runIdx) => {
+    const t = run.capture.time;
+    if (t.length > maxSampleCount) maxSampleCount = t.length;
+
+    const baseMeta = analyzeSamplingQuality(t);
+    const isAdaptive = run.capture.metadata.timebasePolicy === 'adaptive-solver';
+    const fs = run.capture.metadata.sampleRate ?? (isAdaptive ? null : baseMeta.sampleRate);
+    const dt = fs && fs > 0 ? 1 / fs : isAdaptive ? null : baseMeta.medianDt;
+
+    const meta: SamplingMetadata = {
+      ...baseMeta,
+      gapCount: isAdaptive ? 0 : baseMeta.gapCount,
+      gapIndices: isAdaptive ? [] : [...baseMeta.gapIndices],
+      signalNanCount: 0,
+      dataProvenance: run.capture.metadata.dataProvenance,
+      sourceModel: `mos_wcca_${run.capture.metadata.sourceModel.toLowerCase()}`,
+      timebasePolicy: run.capture.metadata.timebasePolicy,
+      sampleRate: fs,
+    };
+
+    const cornerTag = run.channel.toUpperCase();
+
+    for (const trace of run.capture.traces) {
+      const id = isOverlay
+        ? `mos_${run.channel}_${trace.name.toLowerCase()}`
+        : `mos_${trace.name.toLowerCase()}`;
+      const displayName = isOverlay ? `[${cornerTag}] ${trace.name}` : trace.name;
+      const visible = isDefaultVisibleSignal(trace.name, packet, run);
+      if (visible) visibleTraceCount++;
+
+      const isPower = POWER_SIGNALS.has(trace.name);
+      const color = getRawPaletteColor(themeId, colorIdx++);
+      const expr =
+        trace.name === 'P_HS'
+          ? 'Id_HS(t) * Vds_HS(t)'
+          : trace.name === 'P_LS'
+            ? 'Id_LS(t) * Vds_LS(t)'
+            : trace.name === 'P_overlap'
+              ? 'Vbus * I_branch(t) * f_I(t) * f_V(t)'
+              : undefined;
+
+      channels[id] = makeScopeChannel(
+        id,
+        displayName,
+        trace.unit,
+        color,
+        trace.t,
+        trace.v,
+        fs,
+        dt,
+        meta,
+        visible,
+        {
+          isMath: isPower,
+          badgeText: isPower ? packet.options.model : undefined,
+          expr,
+          stepLabel: isOverlay ? cornerTag : undefined,
+          runIndex: isOverlay ? runIdx : undefined,
+        },
+      );
+      drawOrder.push(id);
+    }
   });
 
-  const channels: Record<string, WaveformChannel> = {
-    ch_vgs: chVgs,
-    ch_vds: chVds,
-    ch_ids: chIds,
-    ch_ploss: chPloss,
-  };
-  const drawOrder = ['ch_vgs', 'ch_vds', 'ch_ids', 'ch_ploss'];
+  // Choose sensible active & trigger channels
+  const sideSuffix = packet.side === 'LOW_SIDE' ? 'ls' : 'hs';
+  const preferredActive = isOverlay
+    ? `mos_${primaryRun.channel}_vds_${sideSuffix}`
+    : `mos_vds_${sideSuffix}`;
+  const activeChannelId = channels[preferredActive]
+    ? preferredActive
+    : drawOrder[0] || '';
 
-  if (pwmCmd) {
-    channels['ch_pwm_cmd'] = makeScopeChannel(
-      'ch_pwm_cmd',
-      `PWM_Cmd (${cornerTag})`,
-      'V',
-      cCmd,
-      t,
-      pwmCmd,
-      fs,
-      dt,
-      meta
-    );
-    drawOrder.push('ch_pwm_cmd');
+  const preferredTrig = isOverlay
+    ? `mos_${primaryRun.channel}_vgs_${sideSuffix}`
+    : `mos_vgs_${sideSuffix}`;
+  const triggerChannelId = channels[preferredTrig] ? preferredTrig : activeChannelId;
+
+  const isStatic = packet.topology === 'STATIC_SWITCH' || !(packet.fswKhz > 0);
+  const freqLabel = isStatic ? 'DC' : `${packet.fswKhz}kHz`;
+  const cornerSuffix = isOverlay ? 'ALL' : primaryRun.channel.toUpperCase();
+  const rlTag = primaryRun.reference.rl ? '_RL' : '';
+  const fileName = `WCCA_${packet.partNumber}_${packet.options.model}_${cornerSuffix}${rlTag}_${freqLabel}.wcca`;
+
+  const primaryTime = primaryRun.capture.time;
+  const durationSec =
+    primaryTime.length > 1 ? primaryTime[primaryTime.length - 1] - primaryTime[0] : 0;
+
+  const idTrace =
+    primaryRun.capture.traces.find((tr) => tr.name === (packet.side === 'LOW_SIDE' ? 'Id_LS' : 'Id_HS')) ??
+    primaryRun.capture.traces.find((tr) => tr.name === 'I_load');
+  let iPeakA = 0;
+  if (idTrace) {
+    for (let i = 0; i < idTrace.v.length; i++) {
+      const a = Math.abs(idTrace.v[i]);
+      if (Number.isFinite(a) && a > iPeakA) iPeakA = a;
+    }
   }
 
-  const freqLabel = isStatic ? 'DC' : `${cfg.fswKhz}kHz`;
-  const fileName = `WCCA_${part}_${cornerTag}_${freqLabel}_${ch.tj.toFixed(0)}C.wcca`;
+  const pAvgEstW =
+    packet.side === 'LOW_SIDE' && primaryRun.capture.audit.lowW !== null
+      ? primaryRun.capture.audit.lowW
+      : primaryRun.capture.audit.highW;
+
+  const cornerLabel = isOverlay
+    ? 'Min / Typ / Max 叠加'
+    : primaryRun.channel === 'max'
+      ? 'Max 最劣'
+      : primaryRun.channel === 'typ'
+        ? 'Typ 典型'
+        : 'Min 最小';
 
   const tab: TabState = {
-    id: `mos_wcca_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+    id: `mos_wcca_${Date.now()}_${Math.floor(Math.random() * 10000)}`,
     fileName,
     channels,
     drawOrder,
-    activeChannelId: 'ch_vds',
+    activeChannelId,
     separateView: true,
     plotMode: 'time',
-    view: { startIndex: 0, endIndex: n },
+    view: { startIndex: 0, endIndex: Math.max(1, maxSampleCount) },
     cursors: {
       enabled: false,
       mode: 'off',
@@ -511,15 +306,15 @@ export function buildMosWccaSwitchingTab(
       x2: null,
       y1: null,
       y2: null,
-      trackingChannel: 'ch_vds',
+      trackingChannel: activeChannelId,
     },
     measurementGate: 'view',
     selectedMeasurements: [],
     triggerConfig: {
       enabled: false,
-      channelId: 'ch_vgs',
+      channelId: triggerChannelId,
       type: 'rising',
-      level: ch.gd.vthEff,
+      level: primaryRun.reference.gd.vthEff,
       positionPercent: 15,
     },
     fftOptions: {
@@ -539,15 +334,57 @@ export function buildMosWccaSwitchingTab(
   return {
     tab,
     summary: {
-      partNumber: part,
+      partNumber: packet.partNumber,
       cornerLabel,
-      sampleCount: n,
-      fsHz: fs,
-      durationUs: totalDurationSec * 1e6,
-      fswKhz,
-      vbusV: ch.vbus,
+      model: packet.options.model,
+      overlay: isOverlay,
+      traceCount: drawOrder.length,
+      visibleTraceCount,
+      sampleCount: primaryTime.length,
+      fsHz: primaryRun.capture.metadata.sampleRate,
+      durationUs: durationSec * 1e6,
+      fswKhz: packet.fswKhz,
+      vbusV: primaryRun.reference.vbus,
       iPeakA,
-      pAvgEstW: pSum / n,
+      pAvgEstW,
+      overlapW: primaryRun.capture.audit.overlapW,
+      referenceOverlapW: primaryRun.referenceOverlapW,
     },
   };
+}
+
+/**
+ * Convenience wrapper building a WAVE-Test Pro `TabState` directly from MOSFET + OperatingConfig.
+ */
+export function buildMosWccaSwitchingTab(
+  mos: MosfetDevice,
+  cfg: OperatingConfig,
+  res: EvaluationResult,
+  options: MosWccaPushOptions,
+): MosWccaPushBuildResult | null {
+  const ch =
+    options.channel === 'min'
+      ? res.min
+      : options.channel === 'typ'
+        ? res.typ
+        : res.max;
+  if (!ch || res.error) return null;
+
+  const dc = cfg.topology === 'STATIC_SWITCH';
+  const pushOpts: PushOptions = {
+    channel: options.channel,
+    model: options.model ?? defaultWaveOptions.model,
+    cycles: dc ? 1 : Math.max(1, Math.min(20, Math.round(options.cycles ?? defaultWaveOptions.cycles))),
+    rateHz: options.rateHz,
+    angleDeg: options.angleDeg ?? defaultWaveOptions.angleDeg,
+    recovery: options.recovery ?? defaultWaveOptions.recovery,
+    overlay: options.overlay ?? false,
+  };
+
+  try {
+    const packet = buildWavePacket(mos, cfg, pushOpts);
+    return convertWavePacketToScopeTab(packet);
+  } catch {
+    return null;
+  }
 }

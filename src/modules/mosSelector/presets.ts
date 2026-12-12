@@ -127,6 +127,8 @@ export const DEFAULT_CONFIG: OperatingConfig = {
   parallelCount: 1,
   parallelImbalance: 1.1,
   singleSwitchLoadType: 'INDUCTIVE',
+  loadRMilliohm: 300,
+  loadLUh: 50,
   singleSwitchHasQrr: false,
   tdeadNs: makeTolParam(500, 20, 0),
   driveMode: 'CC',
@@ -219,7 +221,9 @@ export function normalizeOperatingConfig(raw: unknown): OperatingConfig {
     parallelCount: Math.max(1, Math.min(8, Math.round(num(r.parallelCount, DEFAULT_CONFIG.parallelCount)))),
     parallelImbalance: num(r.parallelImbalance, DEFAULT_CONFIG.parallelImbalance),
     singleSwitchLoadType:
-      r.singleSwitchLoadType === 'RESISTIVE' ? 'RESISTIVE' : 'INDUCTIVE',
+      r.singleSwitchLoadType === 'RL' ? 'RL' : r.singleSwitchLoadType === 'RESISTIVE' ? 'RESISTIVE' : 'INDUCTIVE',
+    loadRMilliohm: num(r.loadRMilliohm, DEFAULT_CONFIG.loadRMilliohm),
+    loadLUh: num(r.loadLUh, DEFAULT_CONFIG.loadLUh),
     singleSwitchHasQrr:
       typeof r.singleSwitchHasQrr === 'boolean'
         ? r.singleSwitchHasQrr
@@ -330,6 +334,7 @@ export const AUTOMOTIVE_PRESETS: AutomotivePreset[] = [
     shortDesc: '尾门 / 座椅 / 电子节气门 / EGR · 同步半桥 20kHz · 电阻驱动',
     config: {
       topology: 'HALF_BRIDGE_SYNC',
+      singleSwitchLoadType: 'INDUCTIVE',
       bridgeSide: 'HIGH_SIDE',
       fswKhz: 20,
       vbus: makeManualParam(9.0, 13.5, 16.0),

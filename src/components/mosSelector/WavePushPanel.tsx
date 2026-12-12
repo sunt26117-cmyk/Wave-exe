@@ -1,0 +1,226 @@
+import { useState } from 'react';
+import { Activity, Send } from 'lucide-react';
+import type { EvalChannel, MosfetDevice, OperatingConfig } from '../../modules/mosSelector/types';
+import { defaultWaveOptions } from '../../modules/mosSelector/mosWaveform';
+import {
+  buildWavePacket,
+  dispatchWavePacket,
+  type PushOptions,
+  type WavePacket,
+} from '../../modules/mosSelector/wavePush';
+
+const selectCls =
+  'rounded-md border border-line-strong bg-elevated py-1 px-1.5 text-xs font-medium text-fg focus:border-accent focus:outline-none';
+
+interface WavePushPanelProps {
+  device: MosfetDevice;
+  cfg: OperatingConfig;
+  dirty: boolean;
+  onCompute: () => void;
+  onPushWavePacket?: (packet: WavePacket) => boolean;
+}
+
+export function WavePushPanel({
+  device,
+  cfg,
+  dirty,
+  onCompute,
+  onPushWavePacket,
+}: WavePushPanelProps) {
+  const [options, setOptions] = useState<PushOptions>({ ...defaultWaveOptions, overlay: false });
+  const [status, setStatus] = useState<{
+    key: string;
+    message: string;
+    notes?: string[];
+    error?: boolean;
+  }>();
+
+  const key = JSON.stringify([device, cfg, options]);
+  const update = (patch: Partial<PushOptions>) => setOptions((prev) => ({ ...prev, ...patch }));
+  const three = cfg.topology === 'THREE_PHASE_SVPWM';
+  const dc = cfg.topology === 'STATIC_SWITCH';
+  const canRecover =
+    three ||
+    cfg.topology === 'HALF_BRIDGE_SYNC' ||
+    (!dc && cfg.singleSwitchLoadType !== 'RESISTIVE' && cfg.singleSwitchHasQrr);
+
+  function push() {
+    try {
+      if (dirty) onCompute();
+      const packet = buildWavePacket(device, cfg, {
+        ...options,
+        cycles: dc ? 1 : options.cycles,
+        recovery: canRecover && options.recovery,
+      });
+      const notes = [...new Set(packet.runs.flatMap((r) => r.warnings))];
+      const count = packet.runs.reduce((n, r) => n + r.capture.traces.length, 0);
+      const selected = packet.runs.find((r) => r.channel === options.channel) ?? packet.runs[0];
+      const { overlapW, highW, lowW } = selected.capture.audit;
+      const side =
+        packet.side === 'LOW_SIDE' ? '低边' : dc || (!three && !packet.side) ? '本管' : '高边';
+      const watts = packet.side === 'LOW_SIDE' && lowW !== null ? lowW : highW;
+      const detail = `${selected.channel.toUpperCase()} · ${side}端口 ${watts.toFixed(4)} W · ${
+        lowW === null ? '本管' : '高边'
+      }交叠积分 ${overlapW.toFixed(4)} W · 同工况参考 ${selected.referenceOverlapW.toFixed(4)} W`;
+
+      const eventAccepted = dispatchWavePacket(window, packet);
+      const scopeAccepted = onPushWavePacket ? onPushWavePacket(packet) : false;
+      const accepted = scopeAccepted || eventAccepted;
+
+      setStatus({
+        key,
+        message: `${
+          accepted ? '已推送至示波器主页' : '本地已生成'
+        } ${count} 条波形。${detail}`,
+        notes,
+      });
+    } catch (e) {
+      setStatus({ key, error: true, message: '未推送 · ' + (e as Error).message });
+    }
+  }
+
+  return (
+    <div className="w-full border-t border-line pt-3 space-y-2 text-xs text-fg-secondary">
+      <div className="flex flex-wrap gap-x-3 gap-y-2 items-center">
+        <div className="inline-flex items-center gap-1.5 text-fg font-semibold">
+          <Activity className="w-4 h-4 text-accent" aria-hidden="true" />
+          <span>波形推送 (示波器主页)</span>
+        </div>
+
+        <label className="inline-flex items-center gap-1">
+          <span>工况</span>
+          <select
+            aria-label="波形工况"
+            className={selectCls}
+            value={options.channel}
+            onChange={(e) => update({ channel: e.target.value as EvalChannel })}
+          >
+            <option value="min">Min</option>
+            <option value="typ">Typ</option>
+            <option value="max">Max</option>
+          </select>
+        </label>
+
+        <label className="inline-flex items-center gap-1">
+          <span>模型</span>
+          <select
+            aria-label="波形模型"
+            className={selectCls}
+            value={options.model}
+            onChange={(e) => update({ model: e.target.value as PushOptions['model'] })}
+          >
+            <option value="L1">L1 · WCCA 时序</option>
+            <option value="L2">L2 · 电荷积分</option>
+          </select>
+        </label>
+
+        {!dc && (
+          <label className="inline-flex items-center gap-1">
+            <span>周期</span>
+            <select
+              aria-label="周期数"
+              className={selectCls}
+              value={options.cycles}
+              onChange={(e) => update({ cycles: +e.target.value })}
+            >
+              {[1, 2, 3, 5, 10].map((n) => (
+                <option key={n} value={n}>
+                  {n}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+
+        <label className="inline-flex items-center gap-1">
+          <span>采样</span>
+          <select
+            aria-label="波形采样"
+            className={selectCls}
+            value={options.rateHz ?? 0}
+            onChange={(e) => update({ rateHz: +e.target.value || undefined })}
+          >
+            <option value={0}>自适应</option>
+            {[100, 500, 1000].map((n) => (
+              <option key={n} value={n * 1e6}>
+                {n} MS/s
+              </option>
+            ))}
+          </select>
+        </label>
+
+        <button
+          type="button"
+          id="btn_push_wave"
+          onClick={push}
+          title={dirty ? '先应用左侧参数并计算，再推送当前器件波形到示波器主页' : '生成波形并推送到示波器主页'}
+          className="ml-auto inline-flex items-center gap-1.5 rounded-md bg-accent hover:bg-accent-hover py-1.5 px-3.5 font-semibold text-accent-fg transition-colors cursor-pointer whitespace-nowrap"
+        >
+          <Send className="w-3.5 h-3.5" aria-hidden="true" />
+          <span>Push 波形</span>
+        </button>
+      </div>
+
+      <div className="flex flex-wrap gap-x-4 gap-y-2 items-center">
+        <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+          <input
+            type="checkbox"
+            checked={options.overlay}
+            onChange={(e) => update({ overlay: e.target.checked })}
+            className="rounded border-line-strong accent-[var(--accent)]"
+          />
+          <span>Min / Typ / Max 叠加</span>
+        </label>
+
+        {canRecover && (
+          <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={options.recovery}
+              onChange={(e) => update({ recovery: e.target.checked })}
+              className="rounded border-line-strong accent-[var(--accent)]"
+            />
+            <span>反向恢复估算</span>
+          </label>
+        )}
+
+        {three && (
+          <label className="inline-flex items-center gap-2">
+            <span>电角度</span>
+            <input
+              type="range"
+              min="0"
+              max="180"
+              step="1"
+              className="w-24 accent-[var(--accent)]"
+              value={options.angleDeg}
+              onChange={(e) => update({ angleDeg: +e.target.value })}
+            />
+            <span className="font-mono tabular-nums text-fg">{options.angleDeg}°</span>
+          </label>
+        )}
+
+        {three && <span className="text-fg-muted">局部半桥 D = 50%，仅比较所选角度</span>}
+        {dirty && <span className="text-accent font-medium">推送时自动应用最新工况</span>}
+      </div>
+
+      {status?.key === key && (
+        <div
+          role="status"
+          className={
+            status.error
+              ? 'wvp-alert-danger rounded-md border px-2.5 py-2 text-xs'
+              : 'wvp-alert-info rounded-md border px-2.5 py-2 text-xs space-y-1'
+          }
+        >
+          <p className="font-medium">{status.message}</p>
+          {status.notes?.map((note) => (
+            <p className="text-amber-500 text-[11.5px]" key={note}>
+              ▲ {note}
+            </p>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}

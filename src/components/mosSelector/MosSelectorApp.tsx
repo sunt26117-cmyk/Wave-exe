@@ -3,7 +3,6 @@ import { Download } from 'lucide-react';
 import type { TabState } from '../../types/models';
 import type {
   AutomotivePreset,
-  EvaluationResult,
   MosfetDevice,
   MosfetWccaProject,
   OperatingConfig,
@@ -35,10 +34,8 @@ import {
   upsertLocalProject,
   upsertSavedConfig,
 } from '../../modules/mosSelector/projectFile';
-import {
-  buildMosWccaSwitchingTab,
-  type MosWccaPushOptions,
-} from '../../modules/mosSelector/scopePushBridge';
+import { convertWavePacketToScopeTab } from '../../modules/mosSelector/scopePushBridge';
+import type { WavePacket } from '../../modules/mosSelector/wavePush';
 import { ConfigSidebar } from './ConfigSidebar';
 import { ProjectToolbar } from './ProjectToolbar';
 import { CompareTab } from './CompareTab';
@@ -120,6 +117,9 @@ function loadInitialProjectMeta(): { name: string; updatedAt: string | null } {
 }
 
 function findMatchingPresetId(cfg: OperatingConfig): string | null {
+  if (cfg.singleSwitchLoadType === 'RL' && ['SINGLE_SWITCH', 'HALF_BRIDGE_SYNC'].includes(cfg.topology)) {
+    return null;
+  }
   for (const preset of AUTOMOTIVE_PRESETS) {
     const c = preset.config;
     if (
@@ -490,22 +490,14 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
     onNotify(`已导出 7-Sheet WCCA Excel：${fname}`, 'info');
   };
 
-  const handlePushWaveformToScope = (
-    mos: MosfetDevice,
-    evalCfg: OperatingConfig,
-    res: EvaluationResult,
-    options: MosWccaPushOptions,
-  ) => {
-    const built = buildMosWccaSwitchingTab(mos, evalCfg, res, options);
-    if (!built) {
-      onNotify('当前 WCCA 工况无效，无法生成推送波形。', 'error');
-      return;
-    }
+  const handlePushWavePacket = (packet: WavePacket): boolean => {
+    const built = convertWavePacketToScopeTab(packet);
     onSendTabToScope(built.tab);
     onNotify(
-      `已推送 ${built.summary.partNumber} (${built.summary.cornerLabel}) 开关波形至示波器：${built.summary.sampleCount.toLocaleString()} 点 · Vbus=${built.summary.vbusV.toFixed(1)}V · Ipk=${built.summary.iPeakA.toFixed(1)}A`,
+      `已推送 ${built.summary.partNumber} (${built.summary.model} · ${built.summary.cornerLabel}) ${built.summary.traceCount} 条波形至示波器：${built.summary.sampleCount.toLocaleString()} 点 · 交叠 ${built.summary.overlapW.toFixed(3)} W`,
       'info',
     );
+    return true;
   };
 
   const navItems: { id: ActiveTab; label: string }[] = [
@@ -619,10 +611,11 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
                   devices={devices}
                   activeIdx={safeActiveIdx}
                   cfg={committedCfg}
+                  draftCfg={cfg}
                   isDirty={isDirty}
                   onRunCompute={handleRunCompute}
                   onSelectActive={(idx) => setActiveIdx(idx)}
-                  onPushWaveformToScope={handlePushWaveformToScope}
+                  onPushWavePacket={handlePushWavePacket}
                 />
               )}
 
