@@ -44,6 +44,7 @@ export interface FocDynoLabAppProps {
   onPickScopeRange: (onApply: (tab: TabState) => void) => void;
   onSendTabToScope: (tab: TabState) => void;
   onSendToSixMosThermal: (payload: FocThermalHandoffPayload) => void;
+  onSendOperatingPointToMosSelector?: () => void;
   onAppendMissionStage?: (stage: FocMissionStage) => void;
   onNotify: (msg: string, level?: 'info' | 'warn' | 'error') => void;
 }
@@ -54,6 +55,7 @@ export const FocDynoLabApp: React.FC<FocDynoLabAppProps> = ({
   onPickScopeRange,
   onSendTabToScope,
   onSendToSixMosThermal,
+  onSendOperatingPointToMosSelector,
   onAppendMissionStage,
   onNotify,
 }) => {
@@ -838,6 +840,7 @@ export const FocDynoLabApp: React.FC<FocDynoLabAppProps> = ({
               onSendToSixMosThermal={(payload) => {
                 onSendToSixMosThermal(payload);
               }}
+              onSendOperatingPointToMosSelector={onSendOperatingPointToMosSelector}
               onAppendMissionStage={onAppendMissionStage}
               lastHandoffFp={lastThermalHandoffFp}
               onHandoffSuccess={(fp) => setLastThermalHandoffFp(fp)}

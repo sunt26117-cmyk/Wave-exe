@@ -199,8 +199,18 @@ import {
   LTSPICE_STEP_FILTER_ALL,
   remapChannelIdForStep,
 } from './scopeNavigation';
+import {
+  THERMAL_CONTRACTS_SCHEMA_VERSION,
+  type DirectPowerWaveResult,
+} from '../contracts/thermalContracts';
+import {
+  createPowerTempModel,
+  extractDirectPowerTempModel,
+  generateDirectPowerTempSpiceLib,
+  thermalSimHub,
+} from './thermalSimulation';
 
-type WorkbenchTabKey = 'deconv' | 'loss' | 'soa' | 'foc' | 'dpt';
+type WorkbenchTabKey = 'deconv' | 'loss' | 'soa' | 'foc' | 'dpt' | 'multisource';
 type DeconvSubPlotKey = 'spectrum' | 'structure' | 'residual';
 type FocCanvasMode = 'tj' | 'stall' | 'sweep' | 'mission' | 'derating';
 
@@ -446,6 +456,9 @@ export class ThermalWorkbenchController {
   private lastLossBreakdownLibText: string = '';
   private lastLossBreakdownLibFileName: string = 'MOS_LOSS_BREAKDOWN.lib';
   private userOverrodeLossLibTopo: boolean = false;
+  private lastDirectPowerTempResult: DirectPowerWaveResult | null = null;
+  private multiSourceMounted: boolean = false;
+  private multiSourceMountPromise: Promise<void> | null = null;
   private static readonly GLOBAL_MAP_STORAGE_KEY = 'wvp_thermal_global_map_v2';
 
   private static readonly GLOBAL_MAP_SPECS: Array<{
@@ -761,6 +774,10 @@ export class ThermalWorkbenchController {
     if (this.lastFocSim && this.lastFocSimFingerprint !== this.computeFocInputFingerprint()) {
       this.invalidateFocCaches(true);
     }
+    if (document.body.dataset.workspace !== 'thermal') {
+      window.dispatchEvent(new CustomEvent('wvp-switch-workspace', { detail: { target: 'thermal', skipEnsureOpen: true } }));
+    }
+    modal.classList.remove('hidden');
     modal.style.display = 'flex';
     this.switchTab(this.activeTab);
     this.syncDockHint();
@@ -780,7 +797,11 @@ export class ThermalWorkbenchController {
     }
     if (modal) {
       modal.classList.remove('wvp-thermal-minimized');
+      modal.classList.add('hidden');
       modal.style.display = 'none';
+    }
+    if (document.body.dataset.workspace === 'thermal') {
+      window.dispatchEvent(new CustomEvent('wvp-switch-workspace', { detail: { target: 'scope' } }));
     }
   }
 
@@ -796,6 +817,7 @@ export class ThermalWorkbenchController {
       ['soa', 'thermalTabSoaBtn', 'thermalPanelSoa'],
       ['foc', 'thermalTabFocBtn', 'thermalPanelFoc'],
       ['dpt', 'thermalTabDptBtn', 'thermalPanelDpt'],
+      ['multisource', 'thermalTabMultiSourceBtn', 'thermalPanelMultiSource'],
     ];
     for (const [key, btnId, panelId] of map) {
       const btn = document.getElementById(btnId);
@@ -804,6 +826,12 @@ export class ThermalWorkbenchController {
         btn.setAttribute('aria-selected', key === next ? 'true' : 'false');
       }
       if (panel) panel.classList.toggle('hidden', key !== next);
+    }
+
+    if (next === 'multisource') {
+      void this.ensureMultiSourcePanelMounted();
+      this.syncDockHint();
+      return;
     }
 
     const refreshed = this.refreshDirtyTabIfNeeded(next);
@@ -1719,25 +1747,28 @@ export class ThermalWorkbenchController {
   private syncDockHint(): void {
     const hint = document.getElementById('thermDockHintText');
     if (!hint) return;
-    hint.textContent =
-      window.innerWidth < 1680
-        ? '当前视口宽度 < 1680px，已切换为独立大窗模式 · 拖动标题栏可移动窗口'
-        : '可点击顶部“⇥ 停靠”切回右侧分屏 · 拖动标题栏可移动窗口';
+    hint.textContent = '全屏工作区模式 · 可通过顶部菜单在 示波器 / FOC 测功台 / MOS 选型台 / MOS 热损耗 间随时切换';
   }
 
   private enterCursorPickMode(): void {
     const modal = document.getElementById('thermalModal');
     if (!modal || this.cursorPickActive) return;
+    if (!this.app.getActiveTab()?.drawOrder.length) {
+      this.app.showToast('请先在示波器中打开波形。', 'warn');
+      return;
+    }
     this.scopeFieldBinder.closePopover();
     this.cursorPickActive = true;
-    modal.classList.add('wvp-thermal-minimized');
+    window.dispatchEvent(new CustomEvent('wvp-switch-workspace', { detail: { target: 'scope' } }));
     if (!this.scopeCursorPicker.start(tab => {
       this.cursorPickActive = false;
-      modal.classList.remove('wvp-thermal-minimized');
+      window.dispatchEvent(new CustomEvent('wvp-switch-workspace', { detail: { target: 'thermal', skipEnsureOpen: true } }));
+      modal.classList.remove('hidden', 'wvp-thermal-minimized');
+      modal.style.display = 'flex';
       if (tab) {
         const gateIds: Record<WorkbenchTabKey, string> = {
           deconv: 'thermGateSelect', loss: 'slGateSelect', soa: 'thermSoaGateSelect',
-          foc: 'slGateSelect', dpt: 'slGateSelect',
+          foc: 'slGateSelect', dpt: 'slGateSelect', multisource: 'slGateSelect',
         };
         const gate = document.getElementById(gateIds[this.activeTab]) as HTMLSelectElement | null;
         if (gate) {
@@ -1749,7 +1780,9 @@ export class ThermalWorkbenchController {
       requestAnimationFrame(() => this.redrawActivePlots());
     })) {
       this.cursorPickActive = false;
-      modal.classList.remove('wvp-thermal-minimized');
+      window.dispatchEvent(new CustomEvent('wvp-switch-workspace', { detail: { target: 'thermal', skipEnsureOpen: true } }));
+      modal.classList.remove('hidden', 'wvp-thermal-minimized');
+      modal.style.display = 'flex';
       this.app.showToast('请先打开波形。', 'warn');
     }
   }
@@ -2373,10 +2406,11 @@ export class ThermalWorkbenchController {
     // Tabs + ARIA tablist keyboard navigation (ArrowLeft / ArrowRight / Home / End)
     const thermalTabOrder: Array<[WorkbenchTabKey, string]> = [
       ['deconv', 'thermalTabDeconvBtn'],
+      ['dpt', 'thermalTabDptBtn'],
+      ['foc', 'thermalTabFocBtn'],
       ['loss', 'thermalTabLossBtn'],
       ['soa', 'thermalTabSoaBtn'],
-      ['foc', 'thermalTabFocBtn'],
-      ['dpt', 'thermalTabDptBtn'],
+      ['multisource', 'thermalTabMultiSourceBtn'],
     ];
     thermalTabOrder.forEach(([key, btnId], idx) => {
       const btn = document.getElementById(btnId);
@@ -2640,6 +2674,45 @@ export class ThermalWorkbenchController {
       this.app.showToast('已将 Cauer RC 热网络应用到闭环结温仿真。', 'info');
     });
 
+    document.getElementById('thermSendRcToMultiSimBtn')?.addEventListener('click', () => {
+      if (!this.lastDeconv) {
+        this.app.showToast('请先运行热阻反演。', 'warn');
+        return;
+      }
+      if (this.lastDeconv.physicsAudit.status === 'failed') {
+        this.app.showToast('当前热模型未通过物理有效性检验，已阻止送入多热源矩阵。', 'error');
+        return;
+      }
+      const tabName = this.app.getActiveTab()?.fileName || '实测热阻波形';
+      const pathTag = this.lastDeconv.thermalPathMode === 'pad_ambient' ? '焊盘→环境' : '结→环境';
+      thermalSimHub.pushExtractedRcSlot({
+        id: `rc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        schemaVersion: THERMAL_CONTRACTS_SCHEMA_VERSION,
+        revision: 1,
+        createdAtIso: new Date().toISOString(),
+        source: 'Tab1_ThermalDeconv',
+        label: `${tabName} (${this.lastDeconv.reducedCauer.length}阶 ${pathTag})`,
+        cauerStages: this.lastDeconv.reducedCauer.map((s) => ({
+          r: s.r,
+          c: s.c,
+          label: s.layerLabel,
+        })),
+        fosterStages: this.lastDeconv.reducedFoster.map((s, idx) => ({
+          r: s.r,
+          c: s.c,
+          label: `Foster ${idx + 1}`,
+        })),
+        totalRthKPerW: this.lastDeconv.totalRthCauer,
+        thermalPathMode: this.lastDeconv.thermalPathMode,
+        tAmbC: this.lastDeconv.tAmbC,
+      });
+      this.switchTab('multisource');
+      this.app.showToast(
+        `已将 ${this.lastDeconv.reducedCauer.length} 阶 Cauer RC (Rth=${this.lastDeconv.totalRthCauer.toFixed(3)} K/W) 送入「6. 多热源仿真」，请在「热耦合矩阵」中一键填入。`,
+        'info',
+      );
+    });
+
     document.getElementById('thermInjectSmoothBtn')?.addEventListener('click', () => {
       if (!this.lastDeconv) {
         this.app.showToast('请先运行热阻反演。', 'warn');
@@ -2839,6 +2912,18 @@ export class ThermalWorkbenchController {
       document.body.removeChild(a);
       setTimeout(() => URL.revokeObjectURL(url), 600);
       this.app.showToast(`已下载 ${this.lastLossBreakdownLibFileName}`, 'info');
+    });
+    document.getElementById('thermRunDirectPowerTempBtn')?.addEventListener('click', () => {
+      this.runDirectPowerTempExtraction();
+    });
+    document.getElementById('thermSendDirectPowerToMultiSimBtn')?.addEventListener('click', () => {
+      this.sendDirectPowerModelToMultiSim();
+    });
+    document.getElementById('thermDirectPowerSendCardBtn')?.addEventListener('click', () => {
+      this.sendDirectPowerModelToMultiSim();
+    });
+    document.getElementById('thermSendLossModelToMultiSimBtn')?.addEventListener('click', () => {
+      this.sendLossBreakdownModelToMultiSim();
     });
     document.getElementById('thermLossEventPagePrevBtn')?.addEventListener('click', () => {
       if (this.lossEventPage > 0) {
@@ -3865,6 +3950,12 @@ export class ThermalWorkbenchController {
       applyBtn.disabled = isFailed;
       applyBtn.classList.toggle('opacity-40', isFailed);
       applyBtn.classList.toggle('cursor-not-allowed', isFailed);
+    }
+    const sendMultiRcBtn = document.getElementById('thermSendRcToMultiSimBtn') as HTMLButtonElement | null;
+    if (sendMultiRcBtn) {
+      sendMultiRcBtn.disabled = isFailed;
+      sendMultiRcBtn.classList.toggle('opacity-40', isFailed);
+      sendMultiRcBtn.classList.toggle('cursor-not-allowed', isFailed);
     }
     const injectSmoothBtn = document.getElementById('thermInjectSmoothBtn') as HTMLButtonElement | null;
     if (injectSmoothBtn) {
@@ -8519,6 +8610,372 @@ export class ThermalWorkbenchController {
     if (!silent) {
       this.app.showToast(`已生成 ${exported.fileName} (${exported.validation.valid ? '静态语法校验通过' : '存在语法警告'})。`, exported.validation.valid ? 'info' : 'warn');
     }
+  }
+
+  private ensureMultiSourcePanelMounted(): Promise<void> {
+    if (this.multiSourceMounted) return Promise.resolve();
+    if (!this.multiSourceMountPromise) {
+      const container = document.getElementById('thermalPanelMultiSource');
+      if (!container) return Promise.resolve();
+      container.innerHTML =
+        '<div class="flex items-center justify-center py-12 text-xs text-fg-muted font-mono">正在加载多热源电热耦合仿真模块...</div>';
+      this.multiSourceMountPromise = Promise.all([
+        import('react'),
+        import('react-dom/client'),
+        import('../components/thermalSimulation/MultiHeatSourcePanel'),
+      ])
+        .then(([ReactMod, ReactDomClient, { MultiHeatSourcePanel }]) => {
+          const React = ReactMod.default;
+          const root = ReactDomClient.createRoot(container);
+          root.render(
+            React.createElement(MultiHeatSourcePanel, {
+              getActiveScopeTab: () => this.app.getActiveTab(),
+              onPushTabToScope: (tab: TabState) => {
+                this.app.addTab(tab);
+                this.closeModal();
+              },
+              onNotify: (msg: string, level: 'info' | 'warn' | 'error' = 'info') => {
+                this.app.showToast(msg, level);
+              },
+            }),
+          );
+          this.multiSourceMounted = true;
+        })
+        .catch((err) => {
+          this.multiSourceMountPromise = null;
+          container.innerHTML =
+            '<div class="p-4 text-xs text-rose-400 font-mono">多热源仿真面板加载失败，请重试。</div>';
+          throw err;
+        });
+    }
+    return this.multiSourceMountPromise;
+  }
+
+  private runDirectPowerTempExtraction(): void {
+    const tab = this.app.getActiveTab();
+    if (!tab) {
+      this.app.showToast('请先在示波器中导入含功率波形的文件。', 'warn');
+      return;
+    }
+
+    const allChannels = Object.values(tab.channels);
+    const mappedPowerCh = this.globalChannelMap.power ? tab.channels[this.globalChannelMap.power] : undefined;
+
+    const stripTempSuffix = (raw: string): string =>
+      raw
+        .replace(/@\s*-?\d+(?:\.\d+)?\s*(?:°?c|degc)?/gi, '')
+        .replace(/\[\s*(?:temp|tj|t|tcase)\s*=\s*-?\d+(?:\.\d+)?[^\]]*\]/gi, '')
+        .replace(/\(?\s*(?:temp|tj)\s*=\s*-?\d+(?:\.\d+)?\s*(?:°?c)?\)?/gi, '')
+        .replace(/#(?:step|run)\s*\d+/gi, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .toLowerCase();
+
+    let candidates: WaveformChannel[] = [];
+    if (mappedPowerCh) {
+      const targetBase = stripTempSuffix(mappedPowerCh.name);
+      candidates = allChannels.filter(
+        (ch) => ch.id === mappedPowerCh.id || stripTempSuffix(ch.name) === targetBase,
+      );
+    }
+
+    if (candidates.length === 0) {
+      const powerOnly = allChannels.filter(
+        (ch) =>
+          isChannelUnitCompatible(ch, 'power') ||
+          /^(?:w|mw|kw|uw)$/i.test((ch.unit || '').trim()) ||
+          /(?:^p\(|power|ploss|p_mos|p_sw|p_tot|pw_)/i.test(ch.name),
+      );
+      const groups = new Map<string, WaveformChannel[]>();
+      for (const ch of powerOnly) {
+        const key = stripTempSuffix(ch.name) || ch.id;
+        const arr = groups.get(key) ?? [];
+        arr.push(ch);
+        groups.set(key, arr);
+      }
+      let bestGroup: WaveformChannel[] = [];
+      let bestScore = -1;
+      for (const grp of groups.values()) {
+        const tempCount = new Set(
+          grp
+            .map((c) => extractChannelTempC(c).tjC)
+            .filter((v): v is number => v !== null && Number.isFinite(v)),
+        ).size;
+        const score = tempCount * 100 + grp.length;
+        if (score > bestScore) {
+          bestScore = score;
+          bestGroup = grp;
+        }
+      }
+      candidates = bestGroup.length > 0 ? bestGroup : powerOnly;
+    }
+
+    if (candidates.length === 0) {
+      this.app.showToast(
+        '当前标签页未找到功率通道（单位 W/mW/kW 或顶部全局映射 P 通道）。请先在顶部映射 P 通道或导入功率波形。',
+        'warn',
+      );
+      return;
+    }
+
+    const refTempRaw = parseFloat(
+      (document.getElementById('thermDirectPowerRefTempInput') as HTMLInputElement | null)?.value || '25',
+    );
+    const fallbackTempC = Number.isFinite(refTempRaw) ? refTempRaw : 25;
+    const alphaPctRaw = parseFloat(
+      (document.getElementById('thermDirectPowerAlphaInput') as HTMLInputElement | null)?.value || '0.45',
+    );
+    const singlePointAlphaPerC = Number.isFinite(alphaPctRaw) ? alphaPctRaw / 100 : 0.0045;
+    const gate = this.getSharedAnalysisGate();
+    const firstRange = getChannelGateRange(tab, candidates[0], gate);
+
+    const traces = candidates.map((ch, idx) => {
+      const unitScale = parseSiUnitScale(ch.unit || 'W', 'W');
+      const n = Math.min(ch.t.length, ch.v.length);
+      const meanAc = ch.coupling === 'AC' ? computeChannelMean(ch) : 0;
+      const powerW = new Float64Array(n);
+      for (let i = 0; i < n; i++) {
+        powerW[i] = getChannelDisplayValue(ch, ch.v[i], meanAc) * unitScale;
+      }
+      const tempInfo = extractChannelTempC(ch);
+      return {
+        stepKey: tempInfo.stepKey || `step_${idx}`,
+        tempC: tempInfo.tjC ?? fallbackTempC,
+        channelName: ch.name,
+        timeSec: ch.t.subarray(0, n),
+        powerW,
+      };
+    });
+
+    const subcktInp = document.getElementById('thermLossBreakdownLibSubcktInput') as HTMLInputElement | null;
+    const subName = (subcktInp?.value?.trim() || 'MOS_DIRECT_POWER_TEMP').replace(/[^A-Za-z0-9_]/g, '_');
+    const baseTitle = mappedPowerCh?.name || tab.fileName || 'DirectPowerWave';
+
+    const res = extractDirectPowerTempModel({
+      modelName: `${baseTitle} 纯功率 P(T)`,
+      traces,
+      tStartSec: firstRange.tStart,
+      tEndSec: firstRange.tEnd,
+      singlePointAlphaPerC,
+      subcktName: subName,
+    });
+
+    if (!res.valid || !res.model) {
+      this.app.showToast(
+        `纯功率波形直提失败：${res.errors.join('；') || '未能提取有效功率点'}`,
+        'error',
+      );
+      return;
+    }
+
+    this.lastDirectPowerTempResult = res;
+    const extractedModel = res.model;
+
+    const card = document.getElementById('thermDirectPowerResultCard');
+    const badge = document.getElementById('thermDirectPowerBadge');
+    const summary = document.getElementById('thermDirectPowerSummaryText');
+    const tbody = document.getElementById('thermDirectPowerTableBody');
+    const sendBtn = document.getElementById('thermSendDirectPowerToMultiSimBtn') as HTMLButtonElement | null;
+
+    if (card) card.classList.remove('hidden');
+    if (sendBtn) sendBtn.disabled = false;
+    if (badge) {
+      badge.textContent = `${res.samples.length} 个温度点 · 未拆分项`;
+    }
+    if (summary) {
+      const ptsText = extractedModel.points
+        .map((p) => `${p.tempC.toFixed(0)}°C:${p.pTotalW.toFixed(3)}W`)
+        .join(' → ');
+      summary.textContent = `区间：${gate === 'cursors' ? '游标 X1~X2' : gate === 'view' ? '当前视窗' : '全长波形'} · P(T) 节点：[${ptsText}]${res.warnings.length ? ` · 提示：${res.warnings.join('；')}` : ''}`;
+    }
+    if (tbody) {
+      tbody.innerHTML = res.samples
+        .map(
+          (s) => `
+          <tr>
+            <td class="px-2 py-1 text-fg">${escapeHtml(s.channelName)}</td>
+            <td class="px-2 py-1 text-right text-amber-200">${s.tempC.toFixed(1)} °C</td>
+            <td class="px-2 py-1 text-right text-cyan-300 font-semibold">${s.avgPowerW.toFixed(4)}</td>
+            <td class="px-2 py-1 text-right text-fg-secondary">${s.peakPowerW.toFixed(3)}</td>
+            <td class="px-2 py-1 text-right text-fg-secondary">${s.energyJ.toExponential(3)}</td>
+            <td class="px-2 py-1 text-right text-fg-muted">${s.windowDurationSec.toExponential(2)}</td>
+          </tr>`,
+        )
+        .join('');
+    }
+
+    const textareaEl = document.getElementById('thermLossBreakdownLibTextarea') as HTMLTextAreaElement | null;
+    const copyBtn = document.getElementById('thermLossBreakdownLibCopyBtn') as HTMLButtonElement | null;
+    const dlBtn = document.getElementById('thermLossBreakdownLibDownloadBtn') as HTMLButtonElement | null;
+    const libBadge = document.getElementById('thermLossBreakdownLibValidBadge');
+    const libSummary = document.getElementById('thermLossBreakdownLibSummary');
+
+    const libText = res.spiceLibText || generateDirectPowerTempSpiceLib(extractedModel, subName);
+    this.lastLossBreakdownLibText = libText;
+    this.lastLossBreakdownLibFileName = `${subName}.lib`;
+    if (textareaEl) textareaEl.value = libText;
+    if (copyBtn) copyBtn.disabled = false;
+    if (dlBtn) dlBtn.disabled = false;
+    if (libBadge) {
+      libBadge.textContent = 'VALID (直提总功 .lib)';
+      libBadge.className = 'text-[10px] font-mono text-cyan-300';
+    }
+    if (libSummary) {
+      libSummary.textContent = `已由纯功率波形直接生成总功率 P(T) SPICE 模型（${extractedModel.points.length} 温度点，未拆分导通/开关项）。`;
+    }
+
+    this.app.showToast(
+      `纯功率波形直提 P(T) 完成：${res.samples.length} 个波形 → ${extractedModel.points.length} 个温度点，可一键送入「6. 多热源仿真」。`,
+      'info',
+    );
+  }
+
+  private sendDirectPowerModelToMultiSim(): void {
+    const model = this.lastDirectPowerTempResult?.model;
+    if (!model) {
+      this.app.showToast('请先点击「直提功率 P(T)」生成纯功率温度模型。', 'warn');
+      return;
+    }
+    thermalSimHub.pushPowerModel(model);
+    const refSample = this.lastDirectPowerTempResult?.samples?.[0];
+    if (refSample) {
+      thermalSimHub.pushMeasuredLoss({
+        id: `meas_direct_${Date.now().toString(36)}`,
+        schemaVersion: model.schemaVersion,
+        revision: 1,
+        createdAtIso: new Date().toISOString(),
+        source: 'Tab4_DirectPowerWave',
+        label: model.name,
+        sourceKind: 'power_wave_direct',
+        tempC: refSample.tempC,
+        pTotalW: refSample.avgPowerW,
+        eonIncludesQrr: true,
+        windowDurationSec: refSample.windowDurationSec,
+        energyJ: refSample.energyJ,
+      });
+    }
+    this.switchTab('multisource');
+    this.app.showToast(
+      `已将「${model.name}」送入「6. 多热源仿真」（并同步实测损耗至 MOS 选型台对账）。`,
+      'info',
+    );
+  }
+
+  private sendLossBreakdownModelToMultiSim(): void {
+    const multiSteps = this.lastMultiTempResult?.steps ?? [];
+    const snap = this.lastUnifiedSnapshot;
+    const isLow =
+      this.globalChannelMap.topology === 'low_side' ||
+      (this.globalChannelMap.topology === 'half_bridge' && this.tabInspectSide.loss === 'low') ||
+      (!snap?.highSide && Boolean(snap?.lowSide));
+
+    const pts: Array<{ tempC: number; pTotalW: number }> = [];
+    if (multiSteps.length >= 1) {
+      for (const row of multiSteps) {
+        const pTotalW = isLow
+          ? row.pLowCondW + row.pLowTurnOnW + row.pLowTurnOffW + row.pLowFreewheelW + row.pLowUnclassifiedW
+          : row.pHighCondW + row.pHighTurnOnW + row.pHighTurnOffW + row.pHighFreewheelW + row.pHighUnclassifiedW;
+        if (Number.isFinite(pTotalW) && pTotalW >= 0) {
+          pts.push({ tempC: row.tjC ?? 25, pTotalW });
+        }
+      }
+    } else {
+      const singleLoss = isLow
+        ? (snap?.lowSide?.loss ?? (this.lastWaveformLossResult?.valid ? this.lastWaveformLossResult : null))
+        : (snap?.highSide?.loss ?? (this.lastWaveformLossResult?.valid ? this.lastWaveformLossResult : null));
+      if (singleLoss && singleLoss.valid) {
+        const p0 =
+          singleLoss.pCondW +
+          singleLoss.pTurnOnW +
+          singleLoss.pTurnOffW +
+          singleLoss.pFreewheelW +
+          singleLoss.pUnclassifiedW;
+        const alphaPctRaw = parseFloat(
+          (document.getElementById('thermLossAlphaInput') as HTMLInputElement | null)?.value || '0.45',
+        );
+        const alpha = Number.isFinite(alphaPctRaw) ? alphaPctRaw / 100 : 0.0045;
+        pts.push({ tempC: 25, pTotalW: Math.max(0, p0) });
+        pts.push({ tempC: 125, pTotalW: Math.max(0, p0 * (1 + alpha * 100)) });
+      }
+    }
+
+    if (pts.length === 0) {
+      if (this.lastDirectPowerTempResult?.model) {
+        this.sendDirectPowerModelToMultiSim();
+        return;
+      }
+      this.app.showToast('请先运行损耗计算或「直提功率 P(T)」，再发送到多热源仿真。', 'warn');
+      return;
+    }
+
+    const tabName = this.app.getActiveTab()?.fileName || 'LossTab';
+    const sideStr = isLow ? 'LS下管' : 'HS上管';
+    const model = createPowerTempModel({
+      name: `${tabName} (${sideStr} 分项汇总 P(T))`,
+      sourceKind: 'loss_breakdown',
+      source: 'Tab4_LossBreakdown',
+      hasBreakdown: true,
+      tempDomain: 'junction',
+      points: pts,
+      conditionLabel: `损耗页 ${multiSteps.length || 1} 个温度点实测汇总`,
+    });
+    thermalSimHub.pushPowerModel(model);
+    const firstMulti = multiSteps[0];
+    const singleLossForSnap = isLow
+      ? (snap?.lowSide?.loss ?? (this.lastWaveformLossResult?.valid ? this.lastWaveformLossResult : null))
+      : (snap?.highSide?.loss ?? (this.lastWaveformLossResult?.valid ? this.lastWaveformLossResult : null));
+    if (firstMulti) {
+      const pCond = isLow ? firstMulti.pLowCondW : firstMulti.pHighCondW;
+      const pOn = isLow ? firstMulti.pLowTurnOnW : firstMulti.pHighTurnOnW;
+      const pOff = isLow ? firstMulti.pLowTurnOffW : firstMulti.pHighTurnOffW;
+      const pFw = isLow ? firstMulti.pLowFreewheelW : firstMulti.pHighFreewheelW;
+      const pUn = isLow ? firstMulti.pLowUnclassifiedW : firstMulti.pHighUnclassifiedW;
+      thermalSimHub.pushMeasuredLoss({
+        id: `meas_brk_${Date.now().toString(36)}`,
+        schemaVersion: model.schemaVersion,
+        revision: 1,
+        createdAtIso: new Date().toISOString(),
+        source: 'Tab4_LossBreakdown',
+        label: model.name,
+        sourceKind: 'loss_breakdown',
+        tempC: firstMulti.tjC ?? 25,
+        pTotalW: pCond + pOn + pOff + pFw + pUn,
+        pCondW: pCond,
+        pTurnOnW: pOn,
+        pTurnOffW: pOff,
+        pSwTotalW: pOn + pOff,
+        pFreewheelW: pFw,
+        eonIncludesQrr: true,
+      });
+    } else if (singleLossForSnap && singleLossForSnap.valid) {
+      thermalSimHub.pushMeasuredLoss({
+        id: `meas_brk_${Date.now().toString(36)}`,
+        schemaVersion: model.schemaVersion,
+        revision: 1,
+        createdAtIso: new Date().toISOString(),
+        source: 'Tab4_LossBreakdown',
+        label: model.name,
+        sourceKind: 'loss_breakdown',
+        tempC: 25,
+        pTotalW:
+          singleLossForSnap.pCondW +
+          singleLossForSnap.pTurnOnW +
+          singleLossForSnap.pTurnOffW +
+          singleLossForSnap.pFreewheelW +
+          singleLossForSnap.pUnclassifiedW,
+        pCondW: singleLossForSnap.pCondW,
+        pTurnOnW: singleLossForSnap.pTurnOnW,
+        pTurnOffW: singleLossForSnap.pTurnOffW,
+        pSwTotalW: singleLossForSnap.pTurnOnW + singleLossForSnap.pTurnOffW,
+        pFreewheelW: singleLossForSnap.pFreewheelW,
+        eonIncludesQrr: true,
+      });
+    }
+    this.switchTab('multisource');
+    this.app.showToast(
+      `已将「${model.name}」送入「6. 多热源仿真」（并同步实测损耗至 MOS 选型台对账）。`,
+      'info',
+    );
   }
 
   private async runDptAnalysis(): Promise<void> {

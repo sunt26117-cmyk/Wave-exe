@@ -34,7 +34,7 @@ export function filterCommandItems<T extends Pick<CommandPaletteItem, 'label' | 
 
 export interface CommandPaletteCallbacks {
   onApplyTheme: (themeId: ThemeId) => void;
-  onSwitchWorkspace: (ws: 'scope' | 'focDyno' | 'mosSelector') => void;
+  onSwitchWorkspace: (ws: 'scope' | 'focDyno' | 'mosSelector' | 'thermal') => void;
 }
 
 let overlayEl: HTMLElement | null = null;
@@ -68,7 +68,7 @@ function buildCommands(cb: CommandPaletteCallbacks): CommandPaletteItem[] {
     { id: 'tool-math', group: '分析工具', label: '数学运算 / Clarke 变换', keywords: 'math clarke formula expression 数学 公式', action: () => ensureScopeThenClick('openMathModalBtn') },
     { id: 'tool-anomaly', group: '分析工具', label: '异常毛刺扫描与容差带', keywords: 'anomaly glitch golden band scan 异常 毛刺 容差', action: () => ensureScopeThenClick('openAnomalyModalBtn') },
     { id: 'tool-bldc', group: '分析工具', label: 'BLDC / 三相电机与 PWM 分析', keywords: 'bldc motor hall pwm deadtime three phase 电机 霍尔 死区', action: () => ensureScopeThenClick('openBldcModalBtn') },
-    { id: 'tool-thermal', group: '分析工具', label: '6-MOS 热仿真与结温工作台', keywords: 'thermal mos mosfet tj soa foster loss 热仿真 结温 损耗', action: () => ensureScopeThenClick('openThermalModalBtn') },
+    { id: 'tool-thermal', group: '分析工具', label: 'MOS 热损耗与多热源仿真工作台', keywords: 'thermal mos mosfet tj soa foster loss 热仿真 热损耗 结温 损耗', action: () => cb.onSwitchWorkspace('thermal') },
     { id: 'tool-edit', group: '分析工具', label: '波形编辑与时间对齐', keywords: 'edit ref scale offset shift 波形 编辑 对齐 平移', action: () => ensureScopeThenClick('openEditModalBtn') },
     { id: 'tool-batch', group: '分析工具', label: '批量多文件测量', keywords: 'batch multi file report 批量 测量', action: () => ensureScopeThenClick('openBatchModalBtn') },
 
@@ -98,6 +98,7 @@ function buildCommands(cb: CommandPaletteCallbacks): CommandPaletteItem[] {
     { id: 'ws-scope', group: '工作区与主题', label: '切换到 示波器 工作区', keywords: 'workspace scope oscilloscope 示波器', action: () => cb.onSwitchWorkspace('scope') },
     { id: 'ws-foc', group: '工作区与主题', label: '切换到 FOC 测功台 工作区', keywords: 'workspace foc dyno motor pmsm 测功台 电机', action: () => cb.onSwitchWorkspace('focDyno') },
     { id: 'ws-mos', group: '工作区与主题', label: '切换到 MOS 选型台 (WCCA) 工作区', keywords: 'workspace mos mosfet wcca selector rds loss 选型 器件 损耗', action: () => cb.onSwitchWorkspace('mosSelector') },
+    { id: 'ws-thermal', group: '工作区与主题', label: '切换到 MOS 热损耗 工作区', keywords: 'workspace thermal mos loss tj soa foster cauer 热损耗 热仿真 结温', action: () => cb.onSwitchWorkspace('thermal') },
     { id: 'theme-daylight', group: '工作区与主题', label: '主题：现代浅灰 (Daylight)', keywords: 'theme light daylight 浅灰 明亮 主题', action: () => cb.onApplyTheme('daylight') },
     { id: 'theme-obsidian', group: '工作区与主题', label: '主题：精密深灰 (Obsidian)', keywords: 'theme dark obsidian 深灰 暗色 主题', action: () => cb.onApplyTheme('obsidian') },
     { id: 'theme-midnight', group: '工作区与主题', label: '主题：深海蓝 (Midnight)', keywords: 'theme midnight blue 深海蓝 主题', action: () => cb.onApplyTheme('midnight') },

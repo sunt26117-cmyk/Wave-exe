@@ -165,13 +165,27 @@ export function normalizeMosfetDevice(raw: UnknownRecord): MosfetDevice {
     ? rawAudit.missing_fields.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
     : [];
 
+  const topPartNumber = pickKey(raw, ['part_number', 'partNumber', 'part', 'name']);
+  const partNumberStr = String(
+    pickKey(rawMeta, ['part_number', 'partNumber', 'part', 'name']) ?? topPartNumber ?? '',
+  ).trim();
+
   return {
     schema_version: typeof raw.schema_version === 'string' ? raw.schema_version : '2.0.0',
     meta: {
-      part_number: String(pickKey(rawMeta, ['part_number', 'partNumber', 'part', 'name']) ?? '').trim(),
+      part_number: partNumberStr,
       manufacturer:
-        typeof rawMeta.manufacturer === 'string' ? rawMeta.manufacturer.trim() : undefined,
-      package: typeof rawMeta.package === 'string' ? rawMeta.package.trim() : undefined,
+        typeof rawMeta.manufacturer === 'string'
+          ? rawMeta.manufacturer.trim()
+          : typeof raw.manufacturer === 'string'
+            ? raw.manufacturer.trim()
+            : undefined,
+      package:
+        typeof rawMeta.package === 'string'
+          ? rawMeta.package.trim()
+          : typeof raw.package === 'string'
+            ? raw.package.trim()
+            : undefined,
       channel_type:
         typeof rawMeta.channel_type === 'string' ? rawMeta.channel_type.trim() : 'N-Channel',
       vds_max_V: vdsMax > 0 ? vdsMax : 40,
@@ -229,60 +243,338 @@ export function normalizeMosfetDevice(raw: UnknownRecord): MosfetDevice {
   };
 }
 
+function isMosfetCandidateRecord(item: unknown): item is UnknownRecord {
+  if (!isRecord(item)) return false;
+  const hasParamsSection =
+    isRecord(item.static_params) || isRecord(item.dynamic_params) || isRecord(item.body_diode);
+  if (!hasParamsSection) return false;
+  const rawMeta = isRecord(item.meta) ? item.meta : undefined;
+  const partName = String(
+    pickKey(rawMeta, ['part_number', 'partNumber', 'part', 'name']) ??
+      pickKey(item, ['part_number', 'partNumber']) ??
+      '',
+  ).trim();
+  return partName.length > 0;
+}
+
+/**
+ * Strips // line comments and /* block comments *\/ outside JSON string literals.
+ */
+function stripJsonComments(input: string): string {
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  let i = 0;
+  const n = input.length;
+
+  while (i < n) {
+    const c = input[i];
+    if (inString) {
+      out += c;
+      if (escaped) {
+        escaped = false;
+      } else if (c === '\\') {
+        escaped = true;
+      } else if (c === '"') {
+        inString = false;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (c === '"') {
+      inString = true;
+      out += c;
+      i += 1;
+      continue;
+    }
+
+    if (c === '/' && i + 1 < n && input[i + 1] === '/') {
+      i += 2;
+      while (i < n && input[i] !== '\n' && input[i] !== '\r') i += 1;
+      continue;
+    }
+
+    if (c === '/' && i + 1 < n && input[i + 1] === '*') {
+      i += 2;
+      while (i + 1 < n && !(input[i] === '*' && input[i + 1] === '/')) i += 1;
+      i = Math.min(n, i + 2);
+      continue;
+    }
+
+    out += c;
+    i += 1;
+  }
+
+  return out;
+}
+
+function tryParseJsonLenient(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    const noComments = stripJsonComments(text);
+    const cleaned = noComments.replace(/,\s*([}\]])/g, '$1');
+    return JSON.parse(cleaned);
+  }
+}
+
+/**
+ * Unwraps nested device collections such as:
+ * - `[dev1, dev2]`
+ * - `{ devices: [...] }` / `{ mosfets: [...] }` / `{ library: [...] }` / `{ mosfet_candidates: [...] }`
+ * - `{ data: { devices: [...] } }`
+ * - Dictionary map `{ "BSC014N04LS": { meta: ... }, "IAUT300N08S5": { meta: ... } }`
+ */
+function flattenPotentialDeviceItems(parsed: unknown, depth = 0): unknown[] {
+  if (depth > 6) return [];
+  if (Array.isArray(parsed)) {
+    const out: unknown[] = [];
+    for (const el of parsed) {
+      if (Array.isArray(el)) {
+        out.push(...flattenPotentialDeviceItems(el, depth + 1));
+      } else if (isRecord(el) && !isMosfetCandidateRecord(el)) {
+        const unwrapped = unwrapContainerRecord(el, depth + 1);
+        if (unwrapped) out.push(...unwrapped);
+        else out.push(el);
+      } else {
+        out.push(el);
+      }
+    }
+    return out;
+  }
+
+  if (isRecord(parsed)) {
+    if (isMosfetCandidateRecord(parsed)) {
+      return [parsed];
+    }
+    const unwrapped = unwrapContainerRecord(parsed, depth + 1);
+    if (unwrapped) return unwrapped;
+    return [parsed];
+  }
+
+  return [];
+}
+
+function unwrapContainerRecord(rec: UnknownRecord, depth = 0): unknown[] | null {
+  if (depth > 6) return null;
+  const containerKeys = [
+    'devices',
+    'mosfets',
+    'components',
+    'library',
+    'items',
+    'parts',
+    'candidates',
+    'mosfet_list',
+    'results',
+    'list',
+    'records',
+    'data',
+  ];
+  for (const key of containerKeys) {
+    const val = pickKey(rec, [key]);
+    if (Array.isArray(val)) {
+      const items = flattenPotentialDeviceItems(val, depth + 1);
+      if (items.some((x) => isMosfetCandidateRecord(x))) return items;
+    }
+    if (isRecord(val)) {
+      if (isMosfetCandidateRecord(val)) return [val];
+      const nested = unwrapContainerRecord(val, depth + 1);
+      if (nested && nested.length > 0) return nested;
+    }
+  }
+  // Check if object is a keyed map of MOSFET records or contains arrays under arbitrary custom keys
+  const collected: unknown[] = [];
+  for (const val of Object.values(rec)) {
+    if (isMosfetCandidateRecord(val)) {
+      collected.push(val);
+    } else if (Array.isArray(val)) {
+      const flat = flattenPotentialDeviceItems(val, depth + 1).filter((x) =>
+        isMosfetCandidateRecord(x),
+      );
+      if (flat.length > 0) collected.push(...flat);
+    } else if (isRecord(val)) {
+      const nested = unwrapContainerRecord(val, depth + 1);
+      if (nested && nested.length > 0) collected.push(...nested);
+    }
+  }
+  return collected.length > 0 ? collected : null;
+}
+
+/**
+ * String-escape-aware balanced JSON block scanner.
+ * Extracts multiple top-level `{...}` or `[...]` JSON blocks even when concatenated back-to-back,
+ * separated by newlines/commas/Markdown ```json fences, or mixed with AI prose commentary.
+ */
+function extractTopLevelJsonBlocks(text: string): { blocks: unknown[]; parseFailures: number } {
+  const blocks: unknown[] = [];
+  let parseFailures = 0;
+  const n = text.length;
+  let i = 0;
+
+  while (i < n) {
+    const ch = text[i];
+    if (ch !== '{' && ch !== '[') {
+      i += 1;
+      continue;
+    }
+
+    const start = i;
+    const stack: string[] = [ch === '{' ? '}' : ']'];
+    let inString = false;
+    let escaped = false;
+    let j = i + 1;
+
+    while (j < n && stack.length > 0) {
+      const c = text[j];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (c === '\\') {
+          escaped = true;
+        } else if (c === '"') {
+          inString = false;
+        }
+      } else {
+        if (c === '"') {
+          inString = true;
+        } else if (c === '{') {
+          stack.push('}');
+        } else if (c === '[') {
+          stack.push(']');
+        } else if (c === '}' || c === ']') {
+          if (stack[stack.length - 1] === c) {
+            stack.pop();
+          } else {
+            // Mismatched bracket inside prose — abort this candidate start
+            break;
+          }
+        }
+      }
+      j += 1;
+    }
+
+    if (stack.length === 0) {
+      const candidate = text.slice(start, j);
+      try {
+        blocks.push(tryParseJsonLenient(candidate));
+        i = j;
+        continue;
+      } catch {
+        parseFailures += 1;
+      }
+    }
+
+    // Move past this opening bracket and keep scanning
+    i = start + 1;
+  }
+
+  return { blocks, parseFailures };
+}
+
+/**
+ * Parses one OR MANY MOSFET JSON definitions from pasted text or uploaded file(s).
+ * Supports:
+ * - Single JSON object `{ ... }`
+ * - JSON array `[ { ... }, { ... } ]`
+ * - Wrapped container `{ "devices": [...] }` / project JSON files
+ * - Concatenated / NDJSON objects `{ ... }\n{ ... }` or `{ ... }, { ... }`
+ * - Multiple Markdown ` ```json ... ``` ` code fences with surrounding text
+ */
 export function parseImportedMosJson(rawInput: string): ParseResult {
-  let rawText = rawInput.trim();
-  if (!rawText) {
+  const trimmedInput = rawInput.replace(/^\uFEFF/, '').trim();
+  if (!trimmedInput) {
     return { devices: [], error: '请先粘贴或选择 MOSFET JSON 内容。', warnings: [] };
   }
-  // 自动剥离 AI 输出中可能附带的 ```json ... ``` 围栏
-  rawText = rawText.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
 
+  // Strip outer markdown fence if the whole input is a single fenced block
+  const singleFenceStripped = trimmedInput
+    .replace(/^```(?:json|jsonc|jsonl)?\s*/i, '')
+    .replace(/\s*```$/, '')
+    .trim();
+
+  let rawItems: unknown[] = [];
+  let usedMultiBlockScanner = false;
+  let lastSingleParseErr: string | null = null;
+
+  // Step 1: Try parsing as a single standard or lenient (JSONC / trailing-comma) JSON document first
   try {
-    const parsed = JSON.parse(rawText);
-    const list: unknown[] = Array.isArray(parsed) ? parsed : [parsed];
-    if (list.length === 0) {
-      return { devices: [], error: 'JSON 数组为空，未包含器件数据。', warnings: [] };
-    }
-
-    const validated: MosfetDevice[] = [];
-    const warnings: string[] = [];
-    for (let i = 0; i < list.length; i++) {
-      const item = list[i];
-      if (!isRecord(item) || !isRecord(item.meta) || !isRecord(item.static_params) || !isRecord(item.dynamic_params)) {
-        return {
-          devices: [],
-          error: `第 ${i + 1} 条记录缺少必须字段（meta.part_number / static_params / dynamic_params）。`,
-          warnings: [],
-        };
-      }
-      const partName = String(
-        pickKey(item.meta, ['part_number', 'partNumber', 'part', 'name']) ?? '',
-      ).trim();
-      if (!partName) {
-        return {
-          devices: [],
-          error: `第 ${i + 1} 条记录缺少必须字段（meta.part_number / static_params / dynamic_params）。`,
-          warnings: [],
-        };
-      }
-
-      const normalized = normalizeMosfetDevice(item);
-      validated.push(normalized);
-
-      const missing = collectMissingDeviceFields(normalized);
-      if (missing.length > 0) {
-        const preview = missing.slice(0, 6).join(', ');
-        const suffix = missing.length > 6 ? ` 等共 ${missing.length} 项` : `（共 ${missing.length} 项）`;
-        warnings.push(`${normalized.meta.part_number} 缺失参数：${preview}${suffix}`);
-      }
-    }
-
-    return { devices: validated, error: null, warnings };
+    const parsed = tryParseJsonLenient(singleFenceStripped);
+    rawItems = flattenPotentialDeviceItems(parsed);
   } catch (err) {
+    lastSingleParseErr = err instanceof Error ? err.message : String(err);
+    // Step 2: Fallback to multi-block balanced scanner (handles multiple ```json blocks,
+    // concatenated `{...}{...}`, comma-separated `{...},{...}`, NDJSON, or prose + JSON)
+    usedMultiBlockScanner = true;
+    const strippedFences = trimmedInput.replace(/```(?:json|jsonc|jsonl)?/gi, '\n');
+    const scanned = extractTopLevelJsonBlocks(strippedFences);
+    for (const block of scanned.blocks) {
+      rawItems.push(...flattenPotentialDeviceItems(block));
+    }
+  }
+
+  if (rawItems.length === 0) {
     return {
       devices: [],
-      error: `JSON 解析失败：${err instanceof Error ? err.message : String(err)}`,
+      error: lastSingleParseErr
+        ? `JSON 解析失败（未识别到有效 MOSFET JSON 对象）：${lastSingleParseErr}`
+        : 'JSON 内容为空，未包含有效器件数据。',
       warnings: [],
     };
   }
+
+  const validated: MosfetDevice[] = [];
+  const warnings: string[] = [];
+  const skippedInvalidCount = { count: 0 };
+  const seenParts = new Map<string, number>();
+
+  const hasAnyCandidate = rawItems.some((it) => isMosfetCandidateRecord(it));
+  for (let i = 0; i < rawItems.length; i++) {
+    const item = rawItems[i];
+    if (!isMosfetCandidateRecord(item)) {
+      if (usedMultiBlockScanner || hasAnyCandidate) {
+        // Ignore non-MOSFET JSON fragments or mixed metadata objects when valid devices exist
+        skippedInvalidCount.count += 1;
+        continue;
+      }
+      return {
+        devices: [],
+        error: `第 ${i + 1} 条记录缺少必须字段（meta.part_number 及 static_params / dynamic_params）。`,
+        warnings: [],
+      };
+    }
+
+    const normalized = normalizeMosfetDevice(item);
+    const key = normalized.meta.part_number.toLowerCase();
+    const existingIdx = seenParts.get(key);
+    if (existingIdx !== undefined) {
+      validated[existingIdx] = normalized;
+      warnings.push(`同批次中存在重复型号 ${normalized.meta.part_number}，已按靠后定义覆盖合并。`);
+    } else {
+      seenParts.set(key, validated.length);
+      validated.push(normalized);
+    }
+
+    const missing = collectMissingDeviceFields(normalized);
+    if (missing.length > 0) {
+      const preview = missing.slice(0, 6).join(', ');
+      const suffix = missing.length > 6 ? ` 等共 ${missing.length} 项` : `（共 ${missing.length} 项）`;
+      warnings.push(`${normalized.meta.part_number} 缺失参数：${preview}${suffix}`);
+    }
+  }
+
+  if (validated.length === 0) {
+    return {
+      devices: [],
+      error: '已识别到 JSON 结构，但均缺少 MOSFET 必须字段（meta.part_number / static_params / dynamic_params）。',
+      warnings: [],
+    };
+  }
+
+  if (skippedInvalidCount.count > 0) {
+    warnings.unshift(`已自动忽略 ${skippedInvalidCount.count} 段非 MOSFET 器件结构的 JSON 片段。`);
+  }
+
+  return { devices: validated, error: null, warnings };
 }

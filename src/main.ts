@@ -131,7 +131,8 @@ let focDynoMountPromise: Promise<void> | null = null;
 let mosSelectorMounted = false;
 let mosSelectorMountPromise: Promise<void> | null = null;
 let filterCtrl: FilterWorkbenchController | null = null;
-let activeWorkspace: 'scope' | 'focDyno' | 'mosSelector' = 'scope';
+type WorkspaceId = 'scope' | 'focDyno' | 'mosSelector' | 'thermal';
+let activeWorkspace: WorkspaceId = 'scope';
 
 let scopeCursorPicker: ScopeCursorPicker;
 
@@ -265,6 +266,9 @@ function ensureFocDynoMounted(): Promise<void> {
                 void ensureThermalWorkbench().then((ctrl) => ctrl.loadExternalFocAnalysis(payload));
               });
             },
+            onSendOperatingPointToMosSelector: () => {
+              switchWorkspace('mosSelector');
+            },
             onAppendMissionStage: (stage: FocMissionStage) => {
               requestAnimationFrame(() => {
                 void ensureThermalWorkbench().then((ctrl) => ctrl.appendMissionStageFromDyno(stage, true));
@@ -306,6 +310,15 @@ function ensureMosSelectorMounted(): Promise<void> {
               app.addTab(tab);
               switchWorkspace('scope');
             },
+            onOpenThermalMultiSource: () => {
+              switchWorkspace('thermal', { skipEnsureOpen: true });
+              requestAnimationFrame(() => {
+                void ensureThermalWorkbench().then((ctrl) => {
+                  ctrl.openModal();
+                  ctrl.switchTab('multisource');
+                });
+              });
+            },
             onNotify: (msg, level = 'info') => app.showToast(msg, level),
           })
         );
@@ -323,30 +336,39 @@ function ensureMosSelectorMounted(): Promise<void> {
 
 let lastFocStatusText: string = '[FOC 测功台] 就绪';
 let lastMosStatusText: string = '[MOSFET WCCA 选型台] 就绪 · WCCA 详情页支持一键 Push 开关波形至示波器';
+let lastThermalStatusText: string = '[MOS 热损耗工作台] 就绪 · Foster/Cauer 热阻反演 / 损耗建模 / 多热源耦合仿真';
 
-function switchWorkspace(target: 'scope' | 'focDyno' | 'mosSelector') {
+function switchWorkspace(target: WorkspaceId, opts?: { skipEnsureOpen?: boolean }) {
   activeWorkspace = target;
   if (target !== 'scope') scopeCursorPicker?.cancel();
   document.body.dataset.workspace = target;
   const scopeMain = document.getElementById('scopeWorkspaceMain');
   const dynoView = document.getElementById('focDynoLabView');
   const mosView = document.getElementById('mosSelectorView');
+  const thermalView = document.getElementById('thermalModal');
   const wsScopeBtn = document.getElementById('wsScopeBtn');
   const wsDynoBtn = document.getElementById('wsFocDynoBtn');
   const wsMosBtn = document.getElementById('wsMosSelectorBtn');
+  const wsThermalBtn = document.getElementById('wsThermalBtn');
   const togglePanelBtn = document.getElementById('togglePanelBtn');
 
   const isScope = target === 'scope';
   const isFoc = target === 'focDyno';
   const isMos = target === 'mosSelector';
+  const isThermal = target === 'thermal';
   if (scopeMain) scopeMain.classList.toggle('hidden', !isScope);
   if (dynoView) dynoView.classList.toggle('hidden', !isFoc);
   if (mosView) mosView.classList.toggle('hidden', !isMos);
+  if (thermalView) {
+    thermalView.classList.toggle('hidden', !isThermal);
+    thermalView.style.display = isThermal ? 'flex' : 'none';
+  }
   if (togglePanelBtn) togglePanelBtn.classList.toggle('hidden', !isScope);
 
   wsScopeBtn?.setAttribute('aria-pressed', isScope ? 'true' : 'false');
   wsDynoBtn?.setAttribute('aria-pressed', isFoc ? 'true' : 'false');
   wsMosBtn?.setAttribute('aria-pressed', isMos ? 'true' : 'false');
+  wsThermalBtn?.setAttribute('aria-pressed', isThermal ? 'true' : 'false');
 
   if (isScope) {
     app?.refreshStatusBar();
@@ -357,12 +379,25 @@ function switchWorkspace(target: 'scope' | 'focDyno' | 'mosSelector') {
     void ensureFocDynoMounted().then(() => {
       window.dispatchEvent(new CustomEvent('wvp-workspace-shown'));
     });
-  } else {
+  } else if (isMos) {
     const statusEl = document.getElementById('statusBarContent');
     if (statusEl) statusEl.innerText = lastMosStatusText;
     void ensureMosSelectorMounted().then(() => {
       window.dispatchEvent(new CustomEvent('wvp-workspace-shown'));
     });
+  } else {
+    const statusEl = document.getElementById('statusBarContent');
+    if (statusEl) statusEl.innerText = lastThermalStatusText;
+    if (!opts?.skipEnsureOpen) {
+      void ensureThermalWorkbench()
+        .then((ctrl) => {
+          ctrl.openModal();
+          window.dispatchEvent(new CustomEvent('wvp-workspace-shown'));
+        })
+        .catch((err) => app.showToast(`MOS 热损耗模块加载失败：${err instanceof Error ? err.message : String(err)}`, 'error'));
+    } else {
+      window.dispatchEvent(new CustomEvent('wvp-workspace-shown'));
+    }
   }
 }
 
@@ -458,9 +493,10 @@ window.addEventListener('DOMContentLoaded', () => {
   });
 
   window.addEventListener('wvp-switch-workspace', (ev: Event) => {
-    const target = (ev as CustomEvent<{ target?: 'scope' | 'focDyno' | 'mosSelector' }>).detail?.target;
-    if (target === 'scope' || target === 'focDyno' || target === 'mosSelector') {
-      switchWorkspace(target);
+    const detail = (ev as CustomEvent<{ target?: WorkspaceId; skipEnsureOpen?: boolean }>).detail;
+    const target = detail?.target;
+    if (target === 'scope' || target === 'focDyno' || target === 'mosSelector' || target === 'thermal') {
+      switchWorkspace(target, { skipEnsureOpen: detail?.skipEnsureOpen });
     }
   });
 
@@ -541,17 +577,16 @@ window.addEventListener('DOMContentLoaded', () => {
     onSwitchWorkspace: (ws) => switchWorkspace(ws),
   });
 
-  // Lazy-load MOS Thermal Workbench on first click
+  // Switch directly into full-screen MOS Thermal workspace when clicking toolbar shortcut
   document.getElementById('openThermalModalBtn')?.addEventListener('click', () => {
-    void ensureThermalWorkbench()
-      .then((ctrl) => ctrl.openModal())
-      .catch((err) => app.showToast(`MOS 热仿真模块加载失败：${err instanceof Error ? err.message : String(err)}`, 'error'));
+    switchWorkspace('thermal');
   });
 
-  // Workspace switcher buttons (FOC DynoLab & MOS Selector mount lazily on first switch)
+  // Workspace switcher buttons (FOC DynoLab, MOS Selector & MOS Thermal mount lazily on first switch)
   document.getElementById('wsScopeBtn')?.addEventListener('click', () => switchWorkspace('scope'));
   document.getElementById('wsFocDynoBtn')?.addEventListener('click', () => switchWorkspace('focDyno'));
   document.getElementById('wsMosSelectorBtn')?.addEventListener('click', () => switchWorkspace('mosSelector'));
+  document.getElementById('wsThermalBtn')?.addEventListener('click', () => switchWorkspace('thermal'));
 
   // Live-sync open analysis panels (Measurement Modal, Filter, LTspice badge) when active tab, viewport, or cursors change
   let lastSyncedTabId: string | null = null;

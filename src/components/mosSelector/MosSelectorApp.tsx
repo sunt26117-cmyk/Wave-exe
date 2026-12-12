@@ -1,6 +1,15 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Download } from 'lucide-react';
+import { Activity, AlertTriangle, CheckCircle2, Download, Flame, Layers, Scale, X } from 'lucide-react';
 import type { TabState } from '../../types/models';
+import {
+  buildPowerTempModelFromMosWcca,
+  previewDynoOperatingPointForMosConfig,
+  reconcileMeasuredLossWithWcca,
+  thermalSimHub,
+  type DynoOperatingPointSnapshot,
+  type MeasuredLossSnapshot,
+  type PowerTempModel,
+} from '../../modules/thermalSimulation';
 import type {
   AutomotivePreset,
   MosfetDevice,
@@ -58,6 +67,7 @@ interface SweepRange {
 
 export interface MosSelectorAppProps {
   onSendTabToScope: (tab: TabState) => void;
+  onOpenThermalMultiSource?: () => void;
   onNotify: (msg: string, level?: 'info' | 'warn' | 'error') => void;
 }
 
@@ -137,6 +147,7 @@ function findMatchingPresetId(cfg: OperatingConfig): string | null {
 
 export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
   onSendTabToScope,
+  onOpenThermalMultiSource,
   onNotify,
 }) => {
   const [devices, setDevices] = useState<MosfetDevice[]>(loadInitialDevices);
@@ -167,6 +178,25 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
   const [savedProjects, setSavedProjects] = useState<SavedLocalProjectEntry[]>(loadLocalProjects);
   const [savedConfigs, setSavedConfigs] = useState<SavedConfigPreset[]>(loadSavedConfigs);
   const [activeSavedConfigId, setActiveSavedConfigId] = useState<string | null>(null);
+
+  // Phase 2 cross-workspace snapshots from thermalSimHub
+  const [dynoSnapshot, setDynoSnapshot] = useState<DynoOperatingPointSnapshot | null>(
+    () => thermalSimHub.getSnapshot().latestDynoOperatingPoint,
+  );
+  const [measuredLossSnap, setMeasuredLossSnap] = useState<MeasuredLossSnapshot | null>(
+    () => thermalSimHub.getSnapshot().latestMeasuredLoss,
+  );
+  const [appliedDynoFp, setAppliedDynoFp] = useState<string | null>(null);
+  const [showDynoPreviewModal, setShowDynoPreviewModal] = useState(false);
+  const [showReconcileCard, setShowReconcileCard] = useState(true);
+
+  useEffect(() => {
+    const unsub = thermalSimHub.subscribe((snap) => {
+      setDynoSnapshot(snap.latestDynoOperatingPoint);
+      setMeasuredLossSnap(snap.latestMeasuredLoss);
+    });
+    return unsub;
+  }, []);
 
   useEffect(() => {
     try {
@@ -328,44 +358,38 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
   };
 
   const handleImportDevices = (imported: MosfetDevice[]) => {
-    setDevices((prev) => {
-      const next = [...prev];
-      const touchedIndices: number[] = [];
-      let latestIdx = safeActiveIdx;
-      for (const item of imported) {
-        const existIdx = next.findIndex((d) => d.meta.part_number === item.meta.part_number);
-        if (existIdx >= 0) {
-          next[existIdx] = item;
-          latestIdx = existIdx;
-          touchedIndices.push(existIdx);
-        } else {
-          next.push(item);
-          latestIdx = next.length - 1;
-          touchedIndices.push(latestIdx);
-        }
+    if (imported.length === 0) return;
+    const next = [...devices];
+    const touchedIndices: number[] = [];
+    let latestIdx = safeActiveIdx;
+    for (const item of imported) {
+      const targetKey = item.meta.part_number.trim().toLowerCase();
+      const existIdx = next.findIndex((d) => d.meta.part_number.trim().toLowerCase() === targetKey);
+      if (existIdx >= 0) {
+        next[existIdx] = item;
+        latestIdx = existIdx;
+        touchedIndices.push(existIdx);
+      } else {
+        next.push(item);
+        latestIdx = next.length - 1;
+        touchedIndices.push(latestIdx);
       }
-      setActiveIdx(latestIdx);
-      setCompareIndices((cur) => {
-        const merged = Array.from(new Set([...cur, ...touchedIndices])).sort((a, b) => a - b);
-        setCommittedCompareIndices(merged);
-        return merged;
-      });
-      return next;
-    });
+    }
+    const mergedCompare = Array.from(new Set([...compareIndices, ...touchedIndices])).sort((a, b) => a - b);
+    setDevices(next);
+    setActiveIdx(latestIdx);
+    setCompareIndices(mergedCompare);
+    setCommittedCompareIndices(mergedCompare);
   };
 
   const handleAddDevice = (device: MosfetDevice) => {
-    setDevices((prev) => {
-      const next = [...prev, device];
-      const newIdx = next.length - 1;
-      setActiveIdx(newIdx);
-      setCompareIndices((cur) => {
-        const merged = Array.from(new Set([...cur, newIdx])).sort((a, b) => a - b);
-        setCommittedCompareIndices(merged);
-        return merged;
-      });
-      return next;
-    });
+    const next = [...devices, device];
+    const newIdx = next.length - 1;
+    const mergedCompare = Array.from(new Set([...compareIndices, newIdx])).sort((a, b) => a - b);
+    setDevices(next);
+    setActiveIdx(newIdx);
+    setCompareIndices(mergedCompare);
+    setCommittedCompareIndices(mergedCompare);
   };
 
   const handleDeleteDevice = (idx: number) => {
@@ -560,7 +584,90 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
           </div>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-2 shrink-0 flex-wrap">
+          {dynoSnapshot && (
+            <button
+              type="button"
+              onClick={() => setShowDynoPreviewModal(true)}
+              title="预览并将 FOC 测功台推送的稳态工况（严格换算 I_phase_RMS）应用到选型台 Typ 工况"
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-sm text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer border ${
+                appliedDynoFp === dynoSnapshot.fingerprint
+                  ? 'bg-emerald-950/50 border-emerald-500/60 text-emerald-200 hover:bg-emerald-900/50'
+                  : 'bg-amber-950/60 border-amber-500/70 text-amber-200 hover:bg-amber-900/60'
+              }`}
+            >
+              <Activity className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>
+                {appliedDynoFp === dynoSnapshot.fingerprint ? '✓ 测功台工况已同步' : '载入测功台工况'}
+              </span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              const dev = devices[safeActiveIdx];
+              if (!dev) return;
+              const built = buildPowerTempModelFromMosWcca({
+                device: dev,
+                cfg: committedCfg,
+                channel: 'max',
+              });
+              if (!built.ok || !built.model) {
+                onNotify(`无法生成 ${dev.meta.part_number} 的 P(T) 曲线：${built.error || '当前工况无有效损耗'}`, 'warn');
+                return;
+              }
+              const model = built.model;
+              thermalSimHub.pushPowerModel(model);
+              onNotify(
+                `已将 ${dev.meta.part_number} 的 WCCA P(T) 功耗曲线送入「6. 多热源仿真」（${model.points[0].pTotalW.toFixed(2)}W@${model.points[0].tempC}°C → ${model.points[model.points.length - 1].pTotalW.toFixed(2)}W@${model.points[model.points.length - 1].tempC}°C）。`,
+                'info',
+              );
+              onOpenThermalMultiSource?.();
+            }}
+            title="将当前选中 MOSFET 的 WCCA 功耗随温度曲线 P(Tj) 一键送入热工作台「6. 多热源仿真」"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-elevated hover:bg-hover border border-cyan-600/60 text-cyan-200 rounded-sm text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Flame className="w-3.5 h-3.5 text-amber-300" aria-hidden="true" />
+            <span>送热仿真 P(T)</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const targetIndices =
+                committedCompareIndices.length > 0 ? committedCompareIndices : [safeActiveIdx];
+              const builtModels: PowerTempModel[] = [];
+              const failed: string[] = [];
+              for (const idx of targetIndices) {
+                const dev = devices[idx];
+                if (!dev) continue;
+                const built = buildPowerTempModelFromMosWcca({
+                  device: dev,
+                  cfg: committedCfg,
+                  channel: 'max',
+                });
+                if (built.ok && built.model) {
+                  builtModels.push(built.model);
+                } else {
+                  failed.push(dev.meta.part_number);
+                }
+              }
+              if (builtModels.length === 0) {
+                onNotify('选中的候选器件在当前工况下均未能生成有效 P(T) 曲线，请检查驱动或工况配置。', 'warn');
+                return;
+              }
+              thermalSimHub.pushPowerModelsBatch(builtModels);
+              onNotify(
+                `已将 ${builtModels.length} 颗候选 MOS 的 WCCA P(T) 模型批量送入「6. 多热源仿真」供同板热对比${failed.length ? `（跳过 ${failed.length} 颗无效器件）` : ''}。`,
+                'info',
+              );
+              onOpenThermalMultiSource?.();
+            }}
+            title="将已勾选的多颗对比 MOSFET 的 P(Tj) 曲线批量送入「6. 多热源仿真」，在相同 PCB 热网与 4 阶封装 RC 下对比最高结温"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-elevated hover:bg-hover border border-indigo-500/60 text-indigo-200 rounded-sm text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Layers className="w-3.5 h-3.5 text-indigo-300" aria-hidden="true" />
+            <span>多管送热对比 ({committedCompareIndices.length || 1})</span>
+          </button>
           <button
             type="button"
             onClick={() => handleExportExcel()}
@@ -586,6 +693,117 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
           onNewProject={handleNewProject}
           onNotify={onNotify}
         />
+
+        {/* Phase 2: Real-waveform Measured Loss vs WCCA Envelope Reconciliation Card */}
+        {measuredLossSnap && devices[safeActiveIdx] && (
+          (() => {
+            const activeDev = devices[safeActiveIdx];
+            const report = reconcileMeasuredLossWithWcca(measuredLossSnap, activeDev, committedCfg);
+            if (!report.valid) return null;
+            const statusColor =
+              report.overallStatus === 'within_envelope'
+                ? 'border-emerald-600/50 bg-emerald-950/25'
+                : report.overallStatus === 'above_max'
+                  ? 'border-rose-600/60 bg-rose-950/30'
+                  : 'border-amber-600/60 bg-amber-950/25';
+            const statusText =
+              report.overallStatus === 'within_envelope'
+                ? '✓ 落在 WCCA [Min, Max] 包络内'
+                : report.overallStatus === 'above_max'
+                  ? '⚠ 超出 WCCA Max 上限'
+                  : '● 低于 WCCA Min 下限';
+            return (
+              <div className={`mb-3 rounded-sm border px-3 py-2 text-xs ${statusColor}`}>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Scale className="w-3.5 h-3.5 text-cyan-300 shrink-0" />
+                    <span className="font-semibold text-fg">
+                      实测损耗落点对账 · {activeDev.meta.part_number}
+                    </span>
+                    <span className="text-[11px] font-mono text-fg-secondary">
+                      来源: {measuredLossSnap.label}
+                      {measuredLossSnap.tempC !== undefined ? ` @ ${measuredLossSnap.tempC.toFixed(0)}°C` : ''}
+                    </span>
+                    <span className="font-mono text-[11px] font-semibold text-cyan-200">{statusText}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowReconcileCard((prev) => !prev)}
+                    className="text-[11px] text-fg-muted hover:text-fg underline cursor-pointer"
+                  >
+                    {showReconcileCard ? '收起明细' : '展开明细'}
+                  </button>
+                </div>
+                {showReconcileCard && (
+                  <div className="mt-2 space-y-1.5">
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-[11px] font-mono border-collapse">
+                        <thead>
+                          <tr className="border-b border-line/60 text-fg-muted text-left">
+                            <th className="py-1 pr-2">对账项</th>
+                            <th className="py-1 px-2 text-right">实测/提取值</th>
+                            <th className="py-1 px-2 text-right">WCCA Min</th>
+                            <th className="py-1 px-2 text-right">WCCA Typ</th>
+                            <th className="py-1 px-2 text-right">WCCA Max</th>
+                            <th className="py-1 px-2 text-right">较 Typ 偏差</th>
+                            <th className="py-1 pl-2">落点结论</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {report.rows
+                            .filter((r) => r.measured !== null)
+                            .map((row) => (
+                              <tr key={row.key} className="border-b border-line/30">
+                                <td className="py-1 pr-2 text-fg">{row.label}</td>
+                                <td className="py-1 px-2 text-right font-semibold text-cyan-200">
+                                  {row.measured!.toFixed(3)} {row.unit}
+                                </td>
+                                <td className="py-1 px-2 text-right text-fg-secondary">
+                                  {row.wccaMin !== null ? row.wccaMin.toFixed(3) : '--'}
+                                </td>
+                                <td className="py-1 px-2 text-right text-fg-secondary">
+                                  {row.wccaTyp !== null ? row.wccaTyp.toFixed(3) : '--'}
+                                </td>
+                                <td className="py-1 px-2 text-right text-fg-secondary">
+                                  {row.wccaMax !== null ? row.wccaMax.toFixed(3) : '--'}
+                                </td>
+                                <td className="py-1 px-2 text-right text-fg-secondary">
+                                  {row.diffVsTypPct !== null
+                                    ? `${row.diffVsTypPct >= 0 ? '+' : ''}${row.diffVsTypPct.toFixed(1)}%`
+                                    : '--'}
+                                </td>
+                                <td
+                                  className={`py-1 pl-2 font-semibold ${
+                                    row.status === 'within_envelope'
+                                      ? 'text-emerald-300'
+                                      : row.status === 'above_max'
+                                        ? 'text-rose-300'
+                                        : 'text-amber-300'
+                                  }`}
+                                >
+                                  {row.status === 'within_envelope'
+                                    ? '包络内'
+                                    : row.status === 'above_max'
+                                      ? '超 Max'
+                                      : '低 Min'}
+                                </td>
+                              </tr>
+                            ))}
+                        </tbody>
+                      </table>
+                    </div>
+                    <div className="text-[11px] text-fg-muted">{report.qrrDoubleCountGuardNote}</div>
+                    {report.warnings.map((w, idx) => (
+                      <div key={idx} className="text-[11px] text-amber-300">
+                        ▲ {w}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })()
+        )}
 
         {activeTab === 'library' ? (
           <LibraryTab
@@ -668,6 +886,133 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
           </div>
         )}
       </main>
+
+      {/* Phase 2: Explicit Non-Mutating Preview Modal for DynoLab Operating Point */}
+      {showDynoPreviewModal && dynoSnapshot && (
+        (() => {
+          const preview = previewDynoOperatingPointForMosConfig(dynoSnapshot, cfg);
+          return (
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="dynoToMosPreviewTitle"
+              className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+              onClick={(e) => {
+                if (e.target === e.currentTarget) setShowDynoPreviewModal(false);
+              }}
+            >
+              <div className="bg-panel border border-line rounded-sm shadow-2xl w-full max-w-2xl overflow-hidden flex flex-col">
+                <div className="flex items-center justify-between px-4 py-3 border-b border-line bg-elevated/60">
+                  <div>
+                    <h3 id="dynoToMosPreviewTitle" className="text-sm font-semibold text-fg">
+                      载入 FOC 测功台工况预览（显式换算确认）
+                    </h3>
+                    <p className="text-[11px] text-fg-muted mt-0.5">
+                      {dynoSnapshot.label} · 仅更新 Typ 并保留您的 Min/Max 容差带，不静默覆盖
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowDynoPreviewModal(false)}
+                    className="p-1 text-fg-muted hover:text-fg cursor-pointer"
+                    aria-label="关闭测功台工况预览"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="p-4 space-y-3 max-h-[70vh] overflow-y-auto">
+                  <div className="grid grid-cols-3 gap-2 text-[11px] font-mono bg-chassis/70 border border-line rounded-xs p-2.5">
+                    <div>
+                      <div className="text-fg-muted">测功台 dq 峰值</div>
+                      <div className="text-fg font-semibold">
+                        Id={dynoSnapshot.idPeakA.toFixed(2)}A, Iq={dynoSnapshot.iqPeakA.toFixed(2)}A
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-fg-muted">
+                        {dynoSnapshot.isStall ? '堵转最劣相电流' : '换算相电流 RMS'}
+                      </div>
+                      <div className="text-cyan-300 font-semibold">
+                        {dynoSnapshot.iPhaseRmsA.toFixed(3)} A
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-fg-muted">转速 / 电频率</div>
+                      <div className="text-fg font-semibold">
+                        {dynoSnapshot.rpm.toFixed(0)} rpm · {dynoSnapshot.feHz.toFixed(1)} Hz
+                      </div>
+                    </div>
+                  </div>
+
+                  <table className="w-full text-xs font-mono border-collapse">
+                    <thead>
+                      <tr className="border-b border-line text-fg-muted text-left">
+                        <th className="py-1.5 pr-2">参数</th>
+                        <th className="py-1.5 px-2">当前值</th>
+                        <th className="py-1.5 px-2">导入后</th>
+                        <th className="py-1.5 pl-2">说明</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {preview.diffRows.map((row) => (
+                        <tr key={row.field} className="border-b border-line/40">
+                          <td className="py-1.5 pr-2 text-fg">{row.label}</td>
+                          <td className="py-1.5 px-2 text-fg-muted">{row.beforeText}</td>
+                          <td className={`py-1.5 px-2 font-semibold ${row.changed ? 'text-cyan-300' : 'text-fg-secondary'}`}>
+                            {row.afterText} {row.unit !== '-' ? row.unit : ''}
+                          </td>
+                          <td className="py-1.5 pl-2 text-[11px] text-fg-muted">{row.note || ''}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+
+                  {preview.warnings.length > 0 && (
+                    <div className="rounded-xs border border-amber-500/50 bg-amber-950/30 p-2.5 space-y-1 text-[11px] text-amber-200">
+                      {preview.warnings.map((w, idx) => (
+                        <div key={idx} className="flex items-start gap-1.5">
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-400" />
+                          <span>{w}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex items-center justify-end gap-2 px-4 py-3 border-t border-line bg-elevated/40">
+                  <button
+                    type="button"
+                    onClick={() => setShowDynoPreviewModal(false)}
+                    className="px-3 py-1.5 text-xs border border-line rounded-sm text-fg-secondary hover:text-fg cursor-pointer"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCfg(preview.nextCfg);
+                      setCommittedCfg(structuredClone(preview.nextCfg));
+                      setActivePresetId(null);
+                      setActiveSavedConfigId(null);
+                      setAppliedDynoFp(dynoSnapshot.fingerprint);
+                      setShowDynoPreviewModal(false);
+                      onNotify(
+                        `已应用测功台工况到 MOS 选型台（Vbus=${preview.nextCfg.vbus.typ}V，I=${preview.nextCfg.iload.typ}A，Fsw=${preview.nextCfg.fswKhz}kHz）并立即重算 WCCA。`,
+                        'info',
+                      );
+                    }}
+                    className="wvp-btn-primary inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-sm cursor-pointer"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>应用到选型工况并重算</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          );
+        })()
+      )}
     </div>
   );
 };

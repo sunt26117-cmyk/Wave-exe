@@ -108,15 +108,33 @@ export function LibraryTab({
     });
   };
 
-  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = (ev) => {
-      const text = typeof ev.target?.result === 'string' ? ev.target.result : '';
-      setJsonInput(text);
-    };
-    reader.readAsText(file, 'utf-8');
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const fileList = e.target.files;
+    if (!fileList || fileList.length === 0) return;
+    const files = Array.from(fileList);
+    try {
+      const texts = await Promise.all(files.map((f) => f.text()));
+      const combined = texts.join('\n\n');
+      setJsonInput(combined);
+      const parsed = parseImportedMosJson(combined);
+      if (parsed.error) {
+        setImportFeedback({ type: 'err', text: parsed.error });
+      } else {
+        onImportDevices(parsed.devices);
+        setImportFeedback({
+          type: 'ok',
+          text: `已从 ${files.length} 个文件识别并导入/更新 ${parsed.devices.length} 颗器件（${parsed.devices.map((d) => d.meta.part_number).join(', ')}）。`,
+          warnings: parsed.warnings,
+        });
+      }
+    } catch (err) {
+      setImportFeedback({
+        type: 'err',
+        text: `读取文件失败：${err instanceof Error ? err.message : String(err)}`,
+      });
+    } finally {
+      e.target.value = '';
+    }
   };
 
   const handleExportLibrary = async () => {
@@ -483,10 +501,11 @@ export function LibraryTab({
             </h2>
             <label className="inline-flex items-center gap-1 text-xs font-medium text-accent hover:text-fg cursor-pointer whitespace-nowrap shrink-0">
               <Upload className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>选择 JSON 文件</span>
+              <span>选择 JSON 文件（可多选）</span>
               <input
                 type="file"
-                accept=".json,application/json"
+                multiple
+                accept=".json,.txt,.jsonl,.ndjson,application/json,text/plain"
                 onChange={handleFileUpload}
                 className="sr-only"
               />
@@ -499,7 +518,7 @@ export function LibraryTab({
             rows={7}
             value={jsonInput}
             onChange={(e) => setJsonInput(e.target.value)}
-            placeholder="在此粘贴 AI 提取的 MOSFET JSON（支持自动剥离 ```json 代码块）..."
+            placeholder="支持一次粘贴多颗元件 JSON：JSON 数组 [...]、多段连续 {...} {...}、多个 ```json 代码块、或 { devices: [...] } 器件库文件..."
             className="w-full rounded-md border border-line-strong bg-elevated p-2.5 font-mono text-[11.5px] text-fg focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/20 resize-y"
           />
 

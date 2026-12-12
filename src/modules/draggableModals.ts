@@ -9,7 +9,6 @@
 import { dockToolPanel } from './toolDrawer';
 
 const DOCK_TOGGLE_IDS = new Set([
-  'thermalModal',
   'compareModal',
   'bldcModal',
   'batchModal',
@@ -24,7 +23,7 @@ const DOCK_TOGGLE_IDS = new Set([
   'cropExportModal',
 ]);
 
-const WIDE_MAXIMIZABLE_IDS = new Set(['thermalModal', 'compareModal', 'bldcModal', 'batchModal']);
+const WIDE_MAXIMIZABLE_IDS = new Set(['compareModal', 'bldcModal', 'batchModal']);
 const PRIORITY_IMPORT_OVERLAY_IDS = new Set([
   'csvQualityModal',
   'excelImportModal',

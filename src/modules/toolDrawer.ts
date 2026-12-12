@@ -29,7 +29,7 @@ const TOOL_TAB_LABELS: Record<string, string> = {
 
 const DEFAULT_DRAWER_WIDTH = 420;
 const MAX_DRAWER_TABS = 3;
-const WIDE_WORKBENCH_IDS = new Set(['compareModal', 'bldcModal', 'batchModal', 'thermalModal']);
+const WIDE_WORKBENCH_IDS = new Set(['compareModal', 'bldcModal', 'batchModal']);
 const PREFERRED_TOOL_WIDTHS: Record<string, number> = {
   measureModal: 420,
   filterModal: 440,

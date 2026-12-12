@@ -35,11 +35,10 @@
     <!-- Top Instrument Chassis Header & File Tabs -->
     <header class="flex items-center justify-between bg-panel border-b border-line px-3 h-10 shrink-0 gap-2 select-none">
       <div class="flex items-center gap-2 overflow-x-auto min-w-0">
-        <div class="flex items-center gap-1.5 font-semibold text-xs tracking-wide text-fg shrink-0 whitespace-nowrap">
-          <svg class="w-4 h-4 text-accent" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <div class="flex items-center shrink-0" title="示波器与功率电子分析工作台">
+          <svg class="w-4 h-4 text-accent" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
             <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline>
           </svg>
-          <span>Waveform Viewer Pro</span>
         </div>
         <div class="flex items-center wvp-seg-track rounded-sm p-0.5 text-[11px] font-medium shrink-0">
           <button id="wsScopeBtn" type="button" aria-pressed="true" class="wvp-seg-btn wvp-ws-btn px-2.5 py-0.5 rounded-xs whitespace-nowrap cursor-pointer">
@@ -50,6 +49,9 @@
           </button>
           <button id="wsMosSelectorBtn" type="button" aria-pressed="false" class="wvp-seg-btn wvp-ws-btn px-2.5 py-0.5 rounded-xs whitespace-nowrap cursor-pointer">
             MOS 选型台
+          </button>
+          <button id="wsThermalBtn" type="button" aria-pressed="false" class="wvp-seg-btn wvp-ws-btn px-2.5 py-0.5 rounded-xs whitespace-nowrap cursor-pointer">
+            MOS 热损耗
           </button>
         </div>
         <div class="scope-only h-4 w-px bg-line shrink-0"></div>
@@ -746,7 +748,7 @@
     <div id="scopeToast" class="wvp-toast-stack" role="status" aria-live="polite"></div>
 
     <!-- Bottom Instrument Status Footer -->
-    <footer class="h-7 bg-panel border-t border-line px-3 flex items-center justify-between text-[11px] font-mono text-fg-muted shrink-0 tabular-nums">
+    <footer class="order-last h-7 bg-panel border-t border-line px-3 flex items-center justify-between text-[11px] font-mono text-fg-muted shrink-0 tabular-nums">
       <div id="statusBarContent" class="flex items-center gap-2 truncate select-text cursor-text">
         <span>就绪</span>
       </div>
@@ -2190,14 +2192,14 @@
       </div>
     </div>
 
-    <!-- MOS Electro-Thermal & Dynamic SOA Workbench Modal (Centered Wide Workbench) -->
-    <div id="thermalModal" class="modal-overlay tool-wide-modal modal-backdrop-dim fixed inset-0 z-50 hidden items-center justify-center p-2.5 sm:p-3">
-      <div id="thermalModalDialog" class="bg-panel border border-line-strong rounded-md shadow-2xl w-[95vw] max-w-[1380px] h-[94vh] max-h-[95vh] p-3 sm:p-4 flex flex-col text-xs">
+    <!-- Embedded Full-Screen MOS Electro-Thermal & Dynamic SOA Workspace -->
+    <section id="thermalModal" class="hidden flex-1 min-h-0 flex-col bg-chassis overflow-hidden">
+      <div id="thermalModalDialog" class="bg-panel w-full h-full flex-1 min-h-0 p-3 sm:p-4 flex flex-col text-xs overflow-hidden">
         <!-- Pinned Header -->
         <div class="flex justify-between items-center pb-2 border-b border-line mb-2.5 shrink-0 gap-2">
           <div class="min-w-0">
-            <h2 class="text-sm font-semibold text-fg tracking-wide truncate">MOS 电热仿真、Dynamic SOA 与单桥臂功耗工作台</h2>
-            <div class="text-[11px] font-mono text-fg-muted mt-0.5 truncate">Foster/Cauer 反演 · 损耗剥离与 Tj(t) · Dynamic SOA · 单桥臂功耗 · 双脉冲 DPT</div>
+            <h2 class="text-sm font-semibold text-fg tracking-wide truncate">MOS 热损耗、电热仿真与多热源结温工作台</h2>
+            <div class="text-[11px] font-mono text-fg-muted mt-0.5 truncate">Foster/Cauer 反演 · 损耗剥离与 Tj(t) · Dynamic SOA · 单桥臂功耗 · 双脉冲 DPT · 多热源耦合仿真</div>
           </div>
           <div class="flex flex-wrap items-center justify-end gap-1.5 shrink-0">
             <div class="wvp-scope-bulk-bar" data-scope-bulk-bar="thermal">
@@ -2219,9 +2221,9 @@
                 <span>实时更新</span>
               </label>
             </div>
-            <button id="thermPickCursorsHeaderBtn" type="button" class="px-2 py-1 bg-elevated hover:bg-hover border border-line-strong text-fg font-mono text-[11px] rounded-sm cursor-pointer whitespace-nowrap" title="暂时收起工作台以在主画布拖动 X1/X2 游标区间">画布取游标 X1~X2</button>
+            <button id="thermPickCursorsHeaderBtn" type="button" class="px-2 py-1 bg-elevated hover:bg-hover border border-line-strong text-fg font-mono text-[11px] rounded-sm cursor-pointer whitespace-nowrap" title="切回示波器画布拖动 X1/X2 游标区间，完成后自动返回热损耗工作台">画布取游标 X1~X2</button>
             <button id="thermLoadDemoBtn" type="button" class="px-2.5 py-1 bg-accent/10 hover:bg-accent/20 border border-cyan-600/50 text-cyan-200 font-mono text-[11px] rounded-sm cursor-pointer whitespace-nowrap">载入热阻+开关演示数据</button>
-            <button id="thermCloseTopBtn" type="button" class="text-fg-muted hover:text-white text-base cursor-pointer px-1">✕</button>
+            <button id="thermCloseTopBtn" type="button" class="hidden text-fg-muted hover:text-white text-base cursor-pointer px-1" aria-label="返回示波器">✕</button>
           </div>
         </div>
 
@@ -2330,13 +2332,14 @@
           </div>
         </div>
 
-        <!-- Pinned 5-Tab Underline Switcher -->
-        <div role="tablist" aria-label="MOS 热仿真工作区" class="grid grid-cols-5 gap-1 border-b border-line mb-2.5 shrink-0">
+        <!-- Pinned 6-Tab Underline Switcher -->
+        <div role="tablist" aria-label="MOS 热仿真工作区" class="grid grid-cols-6 gap-1 border-b border-line mb-2.5 shrink-0">
           <button id="thermalTabDeconvBtn" type="button" role="tab" aria-selected="true" title="1. 热阻反演与 LTspice .subckt 网表校验" class="wvp-thermal-tab py-1.5 px-2 text-xs cursor-pointer truncate">1. 热阻</button>
           <button id="thermalTabDptBtn" type="button" role="tab" aria-selected="false" title="2. DPT 单脉冲抓窗核查与双阈值死区实测（多温仅显示最低温）" class="wvp-thermal-tab py-1.5 px-2 text-xs cursor-pointer truncate">2. DPT</button>
           <button id="thermalTabFocBtn" type="button" role="tab" aria-selected="false" title="3. 单桥臂实测功耗分析（固定占空比 / FOC-A相，支持全波形与 X1-X2 选区，前台仅显示最低温）" class="wvp-thermal-tab py-1.5 px-2 text-xs cursor-pointer truncate">3. 单桥臂功耗<span id="thermTabBadgeFoc" class="hidden"></span></button>
-          <button id="thermalTabLossBtn" type="button" role="tab" aria-selected="false" title="4. 多温步进分项功耗汇总、Rds(on)-Tj 趋势与单管/半桥 .lib 导出" class="wvp-thermal-tab py-1.5 px-2 text-xs cursor-pointer truncate">4. 损耗</button>
+          <button id="thermalTabLossBtn" type="button" role="tab" aria-selected="false" title="4. 多温步进分项功耗汇总、纯功率波形直提 P(T) 与 .lib 导出" class="wvp-thermal-tab py-1.5 px-2 text-xs cursor-pointer truncate">4. 损耗</button>
           <button id="thermalTabSoaBtn" type="button" role="tab" aria-selected="false" title="5. Dynamic SOA 对数轨迹安全裕量评估" class="wvp-thermal-tab py-1.5 px-2 text-xs cursor-pointer truncate">5. SOA</button>
+          <button id="thermalTabMultiSourceBtn" type="button" role="tab" aria-selected="false" title="6. 多热源电热耦合仿真（四管全桥 / 六管 FOC · 4阶结到焊盘 RC · P(T) 电热闭环）" class="wvp-thermal-tab py-1.5 px-2 text-xs cursor-pointer truncate">6. 多热源仿真</button>
         </div>
 
         <!-- Workbench Body (2-column split on wide modal, 1-column scroll on narrow/docked) -->
@@ -2585,6 +2588,7 @@
                       <button id="thermCopySpiceBtn" type="button" class="px-2 py-0.5 bg-elevated hover:bg-hover border border-line text-fg rounded-xs text-[11px] cursor-pointer">复制 SPICE</button>
                       <button id="thermDownloadSpiceBtn" type="button" class="px-2 py-0.5 bg-elevated hover:bg-hover border border-line text-cyan-300 rounded-xs text-[11px] cursor-pointer">下载 .lib</button>
                       <button id="thermApplyToSimBtn" type="button" class="px-2 py-0.5 bg-emerald-950/60 hover:bg-emerald-900/70 border border-emerald-600/60 text-emerald-200 rounded-xs text-[11px] cursor-pointer">应用到 Tj 仿真</button>
+                      <button id="thermSendRcToMultiSimBtn" type="button" class="px-2 py-0.5 bg-cyan-950/60 hover:bg-cyan-900/70 border border-cyan-600/60 text-cyan-200 rounded-xs text-[11px] cursor-pointer" title="将当前反演提取的 Cauer RC 送入「6. 多热源仿真」的热耦合矩阵">填入多热源矩阵</button>
                       <button id="thermInjectSmoothBtn" type="button" class="wvp-btn px-2 py-0.5 rounded-xs text-[11px] cursor-pointer">注入平滑拟合曲线</button>
                       <button id="thermTriggerWatchBtn" type="button" class="px-2 py-0.5 bg-accent/10 hover:bg-accent/20 border border-cyan-600/50 text-cyan-300 font-mono text-[10px] rounded-xs cursor-pointer">联动 Watch LTspice</button>
                     </div>
@@ -2652,6 +2656,31 @@
                       <div id="thermLossSharedRdsSummary" class="text-[10px] font-mono text-fg-secondary truncate">未配置（以实测波形提取为主）</div>
                     </div>
                     <button id="thermRunLossBtn" type="button" class="wvp-btn-primary w-full px-4 py-1.5 rounded-sm cursor-pointer">同步 / 计算多温损耗与 .lib</button>
+                  </div>
+
+                  <!-- Direct Power-Waveform P(T) Mode (No Vgs/Vds/Ids Required) -->
+                  <div class="space-y-2 pt-2 border-t border-line">
+                    <div class="flex items-center justify-between gap-1.5">
+                      <span class="text-[10.5px] font-semibold text-cyan-300">纯功率波形直提 P(T)</span>
+                      <span class="text-[9.5px] font-mono text-fg-muted">无需 Vgs/Vds/Ids</span>
+                    </div>
+                    <p class="text-[10px] font-mono text-fg-muted leading-snug">
+                      直接扫描当前标签页的功率通道（如 LTspice .step temp P(M1) 或示波器 Math 功率波形），按分析区间精确积分总均功，不拆分导通/开关项。
+                    </p>
+                    <div class="grid grid-cols-2 gap-1.5 text-[10px] font-mono">
+                      <label class="block">
+                        <span class="text-fg-muted block mb-0.5">单温默认温度 (°C)</span>
+                        <input id="thermDirectPowerRefTempInput" type="number" step="5" value="25" class="w-full bg-panel border border-line rounded-xs px-1.5 py-1 text-fg" />
+                      </label>
+                      <label class="block">
+                        <span class="text-fg-muted block mb-0.5">单温外推 α (%/°C)</span>
+                        <input id="thermDirectPowerAlphaInput" type="number" step="0.05" value="0.45" class="w-full bg-panel border border-line rounded-xs px-1.5 py-1 text-fg" />
+                      </label>
+                    </div>
+                    <div class="flex items-center gap-1.5">
+                      <button id="thermRunDirectPowerTempBtn" type="button" class="flex-1 px-2.5 py-1.5 bg-cyan-950/60 hover:bg-cyan-900/70 border border-cyan-600/60 text-cyan-200 font-medium text-[11px] rounded-sm cursor-pointer">直提功率 P(T)</button>
+                      <button id="thermSendDirectPowerToMultiSimBtn" type="button" disabled class="px-2.5 py-1.5 bg-emerald-950/60 hover:bg-emerald-900/70 disabled:opacity-40 border border-emerald-600/60 text-emerald-200 text-[11px] rounded-sm cursor-pointer disabled:cursor-not-allowed whitespace-nowrap">送入热仿真</button>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -2725,6 +2754,33 @@
                   </div>
                 </section>
 
+                <!-- Direct Power-Waveform P(T) Result Card -->
+                <section id="thermDirectPowerResultCard" class="hidden bg-well border border-cyan-600/50 rounded-sm p-2.5 space-y-2">
+                  <div class="flex flex-wrap items-center justify-between gap-2 pb-1.5 border-b border-line">
+                    <div class="flex flex-wrap items-center gap-2">
+                      <span class="text-[11px] font-semibold text-cyan-300">纯功率波形直提总功耗模型 P(T)（未拆分导通/开关项）</span>
+                      <span id="thermDirectPowerBadge" class="text-[10px] font-mono text-emerald-300">就绪</span>
+                    </div>
+                    <button id="thermDirectPowerSendCardBtn" type="button" class="px-2 py-0.5 bg-emerald-950/60 hover:bg-emerald-900/70 border border-emerald-600/60 text-emerald-200 font-mono text-[10px] rounded-xs cursor-pointer">发送到多热源仿真 →</button>
+                  </div>
+                  <div id="thermDirectPowerSummaryText" class="text-[10px] font-mono text-fg-secondary tabular-nums">--</div>
+                  <div class="overflow-x-auto max-h-40 overflow-y-auto border border-line rounded-xs">
+                    <table class="w-full text-left font-mono text-[10px] tabular-nums whitespace-nowrap">
+                      <thead class="sticky top-0 bg-panel border-b border-line text-fg-muted">
+                        <tr>
+                          <th class="px-2 py-1">通道名称</th>
+                          <th class="px-2 py-1 text-right">温度 T (°C)</th>
+                          <th class="px-2 py-1 text-right text-cyan-300">总均功 P_avg (W)</th>
+                          <th class="px-2 py-1 text-right">峰值 P_peak (W)</th>
+                          <th class="px-2 py-1 text-right">窗口能量 (J)</th>
+                          <th class="px-2 py-1 text-right">窗口时长 (s)</th>
+                        </tr>
+                      </thead>
+                      <tbody id="thermDirectPowerTableBody" class="divide-y divide-line/60"></tbody>
+                    </table>
+                  </div>
+                </section>
+
                 <!-- Single-MOS / Dual-MOS Breakdown Temperature-Sweep .lib Export -->
                 <section id="thermLossBreakdownLibCard" class="bg-well border border-line rounded-sm p-2.5 space-y-2">
                   <div class="flex flex-wrap items-center justify-between gap-2 pb-1.5 border-b border-line">
@@ -2750,6 +2806,7 @@
                       <button id="thermLossBreakdownLibGenBtn" type="button" class="wvp-btn-primary px-2.5 py-1 rounded-xs text-[10px] cursor-pointer">生成分项 .lib</button>
                       <button id="thermLossBreakdownLibCopyBtn" type="button" disabled class="px-2 py-1 bg-elevated hover:bg-hover disabled:opacity-40 border border-line text-fg rounded-xs text-[10px] cursor-pointer disabled:cursor-not-allowed">复制 .lib</button>
                       <button id="thermLossBreakdownLibDownloadBtn" type="button" disabled class="px-2 py-1 bg-elevated hover:bg-hover disabled:opacity-40 border border-line text-emerald-300 rounded-xs text-[10px] cursor-pointer disabled:cursor-not-allowed">下载 .lib</button>
+                      <button id="thermSendLossModelToMultiSimBtn" type="button" class="px-2 py-1 bg-cyan-950/60 hover:bg-cyan-900/70 border border-cyan-600/60 text-cyan-200 rounded-xs text-[10px] cursor-pointer" title="将本页提取的多温 P(T) 功耗模型送入「6. 多热源仿真」">发送到多热源仿真</button>
                     </div>
                   </div>
                   <div id="thermLossBreakdownLibSummary" class="text-[10px] font-mono text-fg-secondary tabular-nums">点击「同步 / 计算多温损耗与 .lib」后自动按整周期分项防重复计入导出。</div>
@@ -3479,17 +3536,18 @@
               </div>
             </div>
           </div>
+
+          <!-- Tab 6: Multi-Heat-Source Electro-Thermal Coupled Simulation (4-MOS / 6-MOS) -->
+          <div id="thermalPanelMultiSource" class="hidden h-full"></div>
         </div>
 
         <!-- Pinned Bottom Bar -->
         <div class="flex items-center justify-between gap-2 pt-1.5 mt-1.5 border-t border-line shrink-0 text-xs">
-          <span id="thermDockHintText" class="text-[11px] font-mono text-fg-muted">可点击顶部“⇥ 停靠”切回右侧分屏 · 拖动标题栏可移动窗口</span>
-          <button id="thermCloseBottomBtn" type="button" class="px-3 py-1 bg-elevated hover:bg-hover border border-line text-fg rounded-sm text-xs cursor-pointer">关闭</button>
+          <span id="thermDockHintText" class="text-[11px] font-mono text-fg-muted">全屏工作区模式 · 可通过顶部菜单在 示波器 / FOC 测功台 / MOS 选型台 / MOS 热损耗 间随时切换</span>
+          <button id="thermCloseBottomBtn" type="button" class="px-3 py-1 bg-elevated hover:bg-hover border border-line text-fg rounded-sm text-xs cursor-pointer">返回示波器</button>
         </div>
       </div>
-
-
-    </div>
+    </section>
 
     <!-- Shared Target MOSFET Rds(on)-Tj Modal (opened from Tab 2 Loss Analysis; mounts the exact same module card as Tab 4 Single-Leg) -->
     <div id="sharedRdsOnTjModal" class="modal-overlay modal-backdrop-dim fixed inset-0 z-[70] hidden items-center justify-center p-4">

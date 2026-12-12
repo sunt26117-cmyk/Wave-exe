@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Activity, AlertTriangle, Check, ChevronDown, Copy, Download, Flame, PlusCircle } from 'lucide-react';
+import { Activity, AlertTriangle, Check, ChevronDown, Copy, Cpu, Download, Flame, PlusCircle } from 'lucide-react';
 import { MotorParams, SVPWM_LINEAR_LIMIT } from '../../modules/focDyno/motorPhysics';
 import { resolveParamsForSolver } from '../../modules/focDyno/demoData';
 import { MAX_EXPORT_SAMPLES, ExporterModulationMode, synthesizeSixMosWaveform } from '../../modules/focDyno/thermalExporter';
@@ -11,6 +11,10 @@ import {
   computeDynoHandoffFingerprint,
 } from '../../modules/focDyno/scopeBridge';
 import { FocMissionStage, FocMosParams, getFocMosRdsFactorAtTj } from '../../modules/focThermal';
+import {
+  buildOperatingPointSnapshotFromDyno,
+  thermalSimHub,
+} from '../../modules/thermalSimulation';
 import { TabState } from '../../types/models';
 import { MultiChannelWaveChart } from './Charts';
 import { SmoothNumberInput } from './SmoothNumberInput';
@@ -25,6 +29,7 @@ interface Tab3Props {
   onChangeExportPoint: (pt: { vMeasV: number; iBusA: number; nRpm: number }) => void;
   onSendTabToScope: (tab: TabState) => void;
   onSendToSixMosThermal: (payload: FocThermalHandoffPayload) => void;
+  onSendOperatingPointToMosSelector?: () => void;
   onAppendMissionStage?: (stage: FocMissionStage) => void;
   lastHandoffFp?: string | null;
   onHandoffSuccess?: (fp: string) => void;
@@ -39,6 +44,7 @@ export const Tab3ThermalExport: React.FC<Tab3Props> = ({
   onChangeExportPoint,
   onSendTabToScope,
   onSendToSixMosThermal,
+  onSendOperatingPointToMosSelector,
   onAppendMissionStage,
   lastHandoffFp,
   onHandoffSuccess,
@@ -228,6 +234,39 @@ export const Tab3ThermalExport: React.FC<Tab3Props> = ({
     onAppendMissionStage(stage);
   };
 
+  const handleSendToMosSelector = () => {
+    if (!synth || !solverParams) return;
+    if (needsIqConfirmation) {
+      onNotify('存在双根/符号歧义，请先确认 Iq 分支后再发送到 MOS 选型台。');
+      return;
+    }
+    if (synth.error) {
+      onNotify(synth.error);
+      return;
+    }
+    const snap = buildOperatingPointSnapshotFromDyno({
+      vBusV: synth.summary.vBusCapV,
+      idPeakA: 0,
+      iqPeakA: synth.summary.iqPeakA,
+      isStall: synth.summary.isStall,
+      rpm: exportPoint.nRpm,
+      feHz: synth.summary.feHz,
+      modulationMode: synth.summary.modulationMode,
+      modDepthM: synth.summary.mCmd,
+      phiCmdDeg: synth.summary.phiCmdDeg,
+      fswKhz: solverParams.fSwKhz,
+      tDeadNs: solverParams.tDeadNs,
+      tAmbC: synth.summary.tAmbC,
+      torqueNm: synth.pointResult.tEstNm,
+      mechanicalPowerW: synth.pointResult.pOutW,
+    });
+    thermalSimHub.pushDynoOperatingPoint(snap);
+    onNotify(
+      `已发送当前测功台工况到 MOS 选型台（${snap.isStall ? `堵转最劣相电流 ${snap.iPhaseRmsA.toFixed(2)} A` : `Iq 峰值 ${snap.iqPeakA.toFixed(2)} A → 相电流 RMS ${snap.iPhaseRmsA.toFixed(2)} A`}，Vbus=${snap.vBusV.toFixed(2)} V）。`,
+    );
+    onSendOperatingPointToMosSelector?.();
+  };
+
   const copyValue = (key: string, val: string) => {
     navigator.clipboard?.writeText(val);
     setCopiedKey(key);
@@ -379,6 +418,21 @@ export const Tab3ThermalExport: React.FC<Tab3Props> = ({
                 : needsIqConfirmation
                 ? '请先确认 Iq 分支'
                 : '导入恒定工况到 MOS Thermal'}
+            </button>
+
+            <button
+              type="button"
+              disabled={!canExport}
+              title={
+                canExport
+                  ? '将当前测功台稳态工况（严格换算 I_phase_RMS = √(Id²+Iq²)/√2）发送到 MOS 选型台进行多管 WCCA 选型预览'
+                  : '请先完成有效稳态工况求解并确认 Iq 分支'
+              }
+              onClick={handleSendToMosSelector}
+              className="dyno-btn-ghost inline-flex items-center gap-1.5 rounded-sm border border-cyan-500/50 px-3 py-1.5 text-xs font-semibold text-cyan-200 whitespace-nowrap disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer"
+            >
+              <Cpu className="h-3.5 w-3.5 text-cyan-300" />
+              <span>当前工况选管</span>
             </button>
 
             <div className="relative" ref={exportMenuRef}>

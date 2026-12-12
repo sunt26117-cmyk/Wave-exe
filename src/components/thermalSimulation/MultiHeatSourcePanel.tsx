@@ -1,0 +1,1952 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Activity,
+  AlertTriangle,
+  ArrowUpRight,
+  Copy,
+  Cpu,
+  Download,
+  Gauge,
+  Grid,
+  Layers,
+  Play,
+  Plus,
+  Sparkles,
+  Trash2,
+  Upload,
+} from 'lucide-react';
+import type { TabState } from '../../types/models';
+import {
+  THERMAL_CONTRACTS_SCHEMA_VERSION,
+  TOPOLOGY_SOURCE_IDS,
+  TOPOLOGY_SOURCE_LABELS,
+  type AllowableDurationLookupResult,
+  type AllowablePowerLookupResult,
+  type CandidateThermalComparisonResult,
+  type CoupledRcThermalModel,
+  type ExtractedRcSlotPayload,
+  type MultiSourceThermalModel,
+  type PackageRcModel,
+  type PowerTempModel,
+  type RcStageSpec,
+  type SourcePowerBinding,
+  type SteadyMatrixThermalModel,
+  type StepResponseThermalModel,
+  type ThermalJob,
+  type ThermalPowerStage,
+  type ThermalResult,
+  type ThermalSourceId,
+  type ThermalTopologyId,
+} from '../../contracts/thermalContracts';
+import {
+  buildThermalResultScopeTab,
+  createDefaultCoupledRcModel,
+  createReference4MosMatrixModel,
+  DEFAULT_PACKAGE_RC_PRESETS,
+  evaluatePowerAtTemp,
+  extractMissionStageFromScopeChannels,
+  lookupAllowablePowerScale,
+  lookupAllowablePulseDuration,
+  parseSteadyMatrixText,
+  parseThermalProject,
+  runCandidateThermalComparison,
+  serializeThermalProject,
+  solveThermalJob,
+  thermalSimHub,
+  validateThermalJob,
+} from '../../modules/thermalSimulation';
+import { PackageRcModal } from './PackageRcModal';
+
+export interface MultiHeatSourcePanelProps {
+  getActiveScopeTab?: () => TabState | null;
+  onPushTabToScope: (tab: TabState) => void;
+  onNotify: (msg: string, level?: 'info' | 'warn' | 'error') => void;
+}
+
+const TRACE_COLORS = ['#22d3ee', '#f59e0b', '#34d399', '#f472b6', '#a78bfa', '#fb7185'];
+
+function createDefaultStages(
+  sourceIds: readonly ThermalSourceId[],
+  preset: 'pulse_cool' | 'feedback_long' | 'stall',
+): ThermalPowerStage[] {
+  const buildFixed = (val: number): Partial<Record<ThermalSourceId, number>> => {
+    const out: Partial<Record<ThermalSourceId, number>> = {};
+    for (const id of sourceIds) out[id] = val;
+    return out;
+  };
+  const buildScale = (val: number): Partial<Record<ThermalSourceId, number>> => {
+    const out: Partial<Record<ThermalSourceId, number>> = {};
+    for (const id of sourceIds) out[id] = val;
+    return out;
+  };
+
+  if (preset === 'feedback_long') {
+    return [
+      { id: 'st_heat', label: '持续负载加热', durationSec: 60, fixedPowerW: buildFixed(8), modelScale: buildScale(1.0) },
+      { id: 'st_cool', label: '停机自然冷却', durationSec: 20, fixedPowerW: buildFixed(0), modelScale: buildScale(0) },
+    ];
+  }
+  if (preset === 'stall') {
+    const stallW: Partial<Record<ThermalSourceId, number>> = {};
+    const stallS: Partial<Record<ThermalSourceId, number>> = {};
+    sourceIds.forEach((id, idx) => {
+      const heavy = idx < 2;
+      stallW[id] = heavy ? 16 : 4;
+      stallS[id] = heavy ? 1.8 : 0.45;
+    });
+    return [
+      { id: 'st_stall', label: '堵转重相脉冲', durationSec: 10, fixedPowerW: stallW, modelScale: stallS },
+      { id: 'st_cool', label: '堵转保护冷却', durationSec: 30, fixedPowerW: buildFixed(0), modelScale: buildScale(0) },
+    ];
+  }
+  return [
+    { id: 'st_1', label: '加热阶跃', durationSec: 5, fixedPowerW: buildFixed(10), modelScale: buildScale(1.0) },
+    { id: 'st_2', label: '关断冷却', durationSec: 10, fixedPowerW: buildFixed(0), modelScale: buildScale(0) },
+  ];
+}
+
+function createSteadyMatrixForTopology(topology: ThermalTopologyId): SteadyMatrixThermalModel {
+  if (topology === 'full_bridge_4') {
+    return createReference4MosMatrixModel('steady_matrix') as SteadyMatrixThermalModel;
+  }
+  const sourceIds = [...TOPOLOGY_SOURCE_IDS.foc_6];
+  const padLabels = sourceIds.map((id) => TOPOLOGY_SOURCE_LABELS[id].defaultPad);
+  const matrixKPerW = sourceIds.map((_, r) =>
+    sourceIds.map((__, c) => {
+      if (r === c) return 11.5;
+      const phaseDist = Math.abs(Math.floor(r / 2) - Math.floor(c / 2));
+      if (phaseDist === 0) return 2.4;
+      if (phaseDist === 1) return 1.4;
+      return 0.65;
+    }),
+  );
+  return {
+    id: 'default_foc6_steady_matrix',
+    schemaVersion: THERMAL_CONTRACTS_SCHEMA_VERSION,
+    revision: 1,
+    createdAtIso: new Date().toISOString(),
+    source: 'DefaultFoc6Preset',
+    kind: 'steady_matrix',
+    name: '六管 FOC 焊盘稳态热阻矩阵 Rθ (K/W)',
+    topology: 'foc_6',
+    sourceIds,
+    padLabels,
+    referencePlane: 'pad',
+    matrixKPerW,
+  };
+}
+
+function renderDualSvgCharts(result: ThermalResult) {
+  const { timeSec, sourceIds, tPadSeriesC, tJSeriesC, powerSeriesW } = result;
+  if (timeSec.length < 2) return null;
+
+  const hasAnyJunction = sourceIds.some((id) => Boolean(tJSeriesC[id]));
+  const tMin = timeSec[0];
+  const tMax = Math.max(tMin + 1e-6, timeSec[timeSec.length - 1]);
+
+  let yTMin = result.tAmbC;
+  let yTMax = result.tAmbC + 5;
+  for (const id of sourceIds) {
+    const padArr = tPadSeriesC[id];
+    if (padArr) {
+      for (let i = 0; i < padArr.length; i++) {
+        if (padArr[i] < yTMin) yTMin = padArr[i];
+        if (padArr[i] > yTMax) yTMax = padArr[i];
+      }
+    }
+    const jArr = tJSeriesC[id];
+    if (jArr) {
+      for (let i = 0; i < jArr.length; i++) {
+        if (jArr[i] < yTMin) yTMin = jArr[i];
+        if (jArr[i] > yTMax) yTMax = jArr[i];
+      }
+    }
+  }
+  const tPadMargin = Math.max(2, (yTMax - yTMin) * 0.1);
+  yTMin = Math.floor(yTMin - tPadMargin * 0.25);
+  yTMax = Math.ceil(yTMax + tPadMargin);
+
+  let yPMax = 1;
+  for (const id of sourceIds) {
+    const pArr = powerSeriesW[id];
+    if (pArr) {
+      for (let i = 0; i < pArr.length; i++) {
+        if (pArr[i] > yPMax) yPMax = pArr[i];
+      }
+    }
+  }
+  yPMax = Math.ceil(yPMax * 1.15);
+
+  const W = 760;
+  const H1 = 195;
+  const H2 = 125;
+  const padL = 48;
+  const padR = 16;
+  const padT = 14;
+  const padB = 22;
+  const plotW = W - padL - padR;
+
+  const mapX = (t: number) => padL + ((t - tMin) / (tMax - tMin)) * plotW;
+  const mapYT = (v: number) =>
+    padT + (1 - (v - yTMin) / Math.max(1e-6, yTMax - yTMin)) * (H1 - padT - padB);
+  const mapYP = (v: number) => padT + (1 - v / Math.max(1e-6, yPMax)) * (H2 - padT - padB);
+
+  const buildPolyline = (ys: Float64Array, mapY: (v: number) => number): string => {
+    const stride = Math.max(1, Math.floor(timeSec.length / 400));
+    const pts: string[] = [];
+    for (let i = 0; i < timeSec.length; i += stride) {
+      pts.push(`${mapX(timeSec[i]).toFixed(1)},${mapY(ys[i]).toFixed(1)}`);
+    }
+    const last = timeSec.length - 1;
+    if (last % stride !== 0) {
+      pts.push(`${mapX(timeSec[last]).toFixed(1)},${mapY(ys[last]).toFixed(1)}`);
+    }
+    return pts.join(' ');
+  };
+
+  const tTicks = [0, 0.25, 0.5, 0.75, 1].map((f) => tMin + f * (tMax - tMin));
+  const yTTicks = [0, 0.25, 0.5, 0.75, 1].map((f) => yTMin + f * (yTMax - yTMin));
+  const yPTicks = [0, 0.5, 1].map((f) => f * yPMax);
+
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono text-fg-secondary px-1">
+        <div className="flex flex-wrap items-center gap-3">
+          {sourceIds.map((id, idx) => (
+            <span key={id} className="inline-flex items-center gap-1">
+              <span
+                className="inline-block w-2.5 h-2 rounded-[1px]"
+                style={{ backgroundColor: TRACE_COLORS[idx % TRACE_COLORS.length] }}
+              />
+              <span>{id}</span>
+            </span>
+          ))}
+        </div>
+        <span className="text-fg-muted">
+          {hasAnyJunction ? '实线 = 结温 Tj · 虚线 = 焊盘 Tpad' : '实线 = 焊盘 Tpad（未配 4阶结模型）'}
+        </span>
+      </div>
+
+      <div className="bg-stage border border-line rounded-xs p-1.5">
+        <div className="text-[10px] font-mono text-fg-muted px-1 mb-0.5">
+          温升响应曲线 (°C) vs 时间 (s)
+        </div>
+        <svg viewBox={`0 0 ${W} ${H1}`} className="w-full h-[195px] block">
+          {yTTicks.map((val, idx) => {
+            const y = mapYT(val);
+            return (
+              <g key={idx}>
+                <line x1={padL} y1={y} x2={W - padR} y2={y} stroke="currentColor" strokeOpacity={0.12} strokeDasharray="3 3" />
+                <text x={padL - 5} y={y + 3} textAnchor="end" fontSize="9.5" fill="currentColor" fillOpacity={0.6} fontFamily="monospace">
+                  {val.toFixed(0)}°
+                </text>
+              </g>
+            );
+          })}
+          {tTicks.map((tv, idx) => {
+            const x = mapX(tv);
+            return (
+              <g key={idx}>
+                <line x1={x} y1={padT} x2={x} y2={H1 - padB} stroke="currentColor" strokeOpacity={0.08} />
+                <text x={x} y={H1 - 6} textAnchor="middle" fontSize="9.5" fill="currentColor" fillOpacity={0.6} fontFamily="monospace">
+                  {tv.toFixed(1)}s
+                </text>
+              </g>
+            );
+          })}
+          {sourceIds.map((id, idx) => {
+            const color = TRACE_COLORS[idx % TRACE_COLORS.length];
+            const padY = tPadSeriesC[id];
+            const jY = tJSeriesC[id];
+            return (
+              <g key={id}>
+                {padY && (
+                  <polyline
+                    fill="none"
+                    stroke={color}
+                    strokeWidth={jY ? 1.4 : 2}
+                    strokeDasharray={jY ? '4 3' : undefined}
+                    strokeOpacity={jY ? 0.72 : 0.95}
+                    points={buildPolyline(padY, mapYT)}
+                  />
+                )}
+                {jY && (
+                  <polyline
+                    fill="none"
+                    stroke={color}
+                    strokeWidth={2.1}
+                    points={buildPolyline(jY, mapYT)}
+                  />
+                )}
+              </g>
+            );
+          })}
+        </svg>
+      </div>
+
+      <div className="bg-stage border border-line rounded-xs p-1.5">
+        <div className="text-[10px] font-mono text-fg-muted px-1 mb-0.5">
+          实时功耗注入 P(t) (W) — 开启电热闭环时可直观看到功耗随结温升高而抬升
+        </div>
+        <svg viewBox={`0 0 ${W} ${H2}`} className="w-full h-[125px] block">
+          {yPTicks.map((val, idx) => {
+            const y = mapYP(val);
+            return (
+              <g key={idx}>
+                <line x1={padL} y1={y} x2={W - padR} y2={y} stroke="currentColor" strokeOpacity={0.12} strokeDasharray="3 3" />
+                <text x={padL - 5} y={y + 3} textAnchor="end" fontSize="9.5" fill="currentColor" fillOpacity={0.6} fontFamily="monospace">
+                  {val.toFixed(1)}W
+                </text>
+              </g>
+            );
+          })}
+          {tTicks.map((tv, idx) => {
+            const x = mapX(tv);
+            return (
+              <text key={idx} x={x} y={H2 - 6} textAnchor="middle" fontSize="9.5" fill="currentColor" fillOpacity={0.6} fontFamily="monospace">
+                {tv.toFixed(1)}s
+              </text>
+            );
+          })}
+          {sourceIds.map((id, idx) => {
+            const color = TRACE_COLORS[idx % TRACE_COLORS.length];
+            const py = powerSeriesW[id];
+            if (!py) return null;
+            return (
+              <polyline
+                key={id}
+                fill="none"
+                stroke={color}
+                strokeWidth={1.7}
+                points={buildPolyline(py, mapYP)}
+              />
+            );
+          })}
+        </svg>
+      </div>
+    </div>
+  );
+}
+
+export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
+  getActiveScopeTab,
+  onPushTabToScope,
+  onNotify,
+}) => {
+  const projectFileInputRef = useRef<HTMLInputElement>(null);
+  const [powerModels, setPowerModels] = useState<PowerTempModel[]>(
+    () => thermalSimHub.getSnapshot().powerModels,
+  );
+  const [extractedRcSlots, setExtractedRcSlots] = useState<ExtractedRcSlotPayload[]>(
+    () => thermalSimHub.getSnapshot().extractedRcSlots,
+  );
+
+  useEffect(() => {
+    return thermalSimHub.subscribe((snap) => {
+      setPowerModels(snap.powerModels);
+      setExtractedRcSlots(snap.extractedRcSlots);
+    });
+  }, []);
+
+  const [topology, setTopology] = useState<ThermalTopologyId>('full_bridge_4');
+  const [modelKind, setModelKind] = useState<'rc_network' | 'step_response' | 'steady_matrix'>('rc_network');
+  const [rcModel, setRcModel] = useState<CoupledRcThermalModel>(() =>
+    createDefaultCoupledRcModel('full_bridge_4'),
+  );
+  const [steadyModel, setSteadyModel] = useState<SteadyMatrixThermalModel>(() =>
+    createSteadyMatrixForTopology('full_bridge_4'),
+  );
+  const [stepModel, setStepModel] = useState<StepResponseThermalModel>(
+    () => createReference4MosMatrixModel('step_response') as StepResponseThermalModel,
+  );
+
+  const activeModel: MultiSourceThermalModel =
+    modelKind === 'rc_network'
+      ? rcModel
+      : modelKind === 'steady_matrix'
+        ? steadyModel
+        : stepModel;
+
+  const sourceIds = activeModel.sourceIds;
+
+  const [mode, setMode] = useState<'transient' | 'steady'>('transient');
+  const [tAmbC, setTAmbC] = useState<number>(25);
+  const [cycles, setCycles] = useState<number>(1);
+  const [enableElectroThermalFeedback, setEnableElectroThermalFeedback] = useState<boolean>(true);
+  const [tempLimitsC, setTempLimitsC] = useState<Partial<Record<ThermalSourceId, number>>>({});
+  const [powerBindings, setPowerBindings] = useState<Partial<Record<ThermalSourceId, string>>>({});
+  const [packageModels, setPackageModels] = useState<Partial<Record<ThermalSourceId, PackageRcModel | null>>>({});
+  const [stages, setStages] = useState<ThermalPowerStage[]>(() =>
+    createDefaultStages(TOPOLOGY_SOURCE_IDS.full_bridge_4, 'pulse_cool'),
+  );
+
+  const [showMatrixEditor, setShowMatrixEditor] = useState<boolean>(false);
+  const [matrixPasteText, setMatrixPasteText] = useState<string>('');
+  const [rcAssignTargetId, setRcAssignTargetId] = useState<ThermalSourceId>('Q1');
+  const [bulkPowerModelId, setBulkPowerModelId] = useState<string>('');
+  const [pkgModalOpen, setPkgModalOpen] = useState<boolean>(false);
+  const [pkgModalTarget, setPkgModalTarget] = useState<ThermalSourceId | 'ALL'>('ALL');
+
+  const [result, setResult] = useState<ThermalResult | null>(null);
+  const [solveMs, setSolveMs] = useState<number>(0);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  // Phase 2 advanced analysis states
+  const [showAdvancedTools, setShowAdvancedTools] = useState<boolean>(false);
+  const [advancedTab, setAdvancedTab] = useState<'compare' | 'allowable'>('compare');
+  const [compareResult, setCompareResult] = useState<CandidateThermalComparisonResult | null>(null);
+  const [targetLimitC, setTargetLimitC] = useState<number>(150);
+  const [allowablePowerRes, setAllowablePowerRes] = useState<AllowablePowerLookupResult | null>(null);
+  const [allowableDurRes, setAllowableDurRes] = useState<AllowableDurationLookupResult | null>(null);
+
+  useEffect(() => {
+    if (sourceIds.length > 0 && !sourceIds.includes(rcAssignTargetId)) {
+      setRcAssignTargetId(sourceIds[0]);
+    }
+  }, [sourceIds, rcAssignTargetId]);
+
+  useEffect(() => {
+    if (powerModels.length > 0 && (!bulkPowerModelId || !powerModels.some((m) => m.id === bulkPowerModelId))) {
+      setBulkPowerModelId(powerModels[0].id);
+    }
+  }, [powerModels, bulkPowerModelId]);
+
+  const effectiveMode: 'transient' | 'steady' =
+    modelKind === 'steady_matrix' ? 'steady' : mode;
+
+  const handleTopologyChange = (nextTopo: ThermalTopologyId) => {
+    if (nextTopo === topology) return;
+    setTopology(nextTopo);
+    const nextRc = createDefaultCoupledRcModel(nextTopo);
+    const nextSteady = createSteadyMatrixForTopology(nextTopo);
+    setRcModel(nextRc);
+    setSteadyModel(nextSteady);
+    if (modelKind === 'step_response' && nextTopo === 'foc_6') {
+      setModelKind('rc_network');
+    }
+    setPowerBindings({});
+    setPackageModels({});
+    setTempLimitsC({});
+    setStages(createDefaultStages(nextRc.sourceIds, 'pulse_cool'));
+    setResult(null);
+    setErrorMsg(null);
+  };
+
+  const handleModelKindChange = (nextKind: 'rc_network' | 'step_response' | 'steady_matrix') => {
+    if (nextKind === 'step_response' && topology !== 'full_bridge_4') {
+      setTopology('full_bridge_4');
+      setRcModel(createDefaultCoupledRcModel('full_bridge_4'));
+      setSteadyModel(createSteadyMatrixForTopology('full_bridge_4'));
+      setStages(createDefaultStages(TOPOLOGY_SOURCE_IDS.full_bridge_4, 'pulse_cool'));
+    }
+    setModelKind(nextKind);
+    if (nextKind === 'steady_matrix') setMode('steady');
+    setResult(null);
+    setErrorMsg(null);
+  };
+
+  const handleBindPowerToAll = () => {
+    if (!bulkPowerModelId) {
+      onNotify('请先在损耗页（纯功率波形或分项）或 MOS 选型台推送 P(T) 模型。', 'warn');
+      return;
+    }
+    const nextBindings: Partial<Record<ThermalSourceId, string>> = {};
+    for (const id of sourceIds) nextBindings[id] = bulkPowerModelId;
+    setPowerBindings(nextBindings);
+    const pm = powerModels.find((m) => m.id === bulkPowerModelId);
+    onNotify(`已将「${pm?.name || 'P(T) 模型'}」一键绑定至全部 ${sourceIds.length} 颗 MOS。`, 'info');
+  };
+
+  const handleBindPowerToOne = (srcId: ThermalSourceId, modelId: string) => {
+    setPowerBindings((prev) => {
+      const copy = { ...prev };
+      if (!modelId) delete copy[srcId];
+      else copy[srcId] = modelId;
+      return copy;
+    });
+  };
+
+  const handleApplyExtractedRcSlot = (slot: ExtractedRcSlotPayload, applyAll: boolean) => {
+    if (modelKind !== 'rc_network') setModelKind('rc_network');
+    const clonedStages: RcStageSpec[] = slot.cauerStages.map((s) => ({
+      r: s.r,
+      c: s.c,
+      label: s.label,
+    }));
+    setRcModel((prev) => {
+      const nextLadders: Record<string, RcStageSpec[]> = { ...prev.padToAmbientLadders };
+      if (applyAll) {
+        for (const id of prev.sourceIds) {
+          nextLadders[id] = clonedStages.map((s) => ({ ...s }));
+        }
+      } else if (prev.sourceIds.includes(rcAssignTargetId)) {
+        nextLadders[rcAssignTargetId] = clonedStages;
+      }
+      return {
+        ...prev,
+        name: applyAll
+          ? `${prev.topology === 'foc_6' ? '六管 FOC' : '四管全桥'} 实测耦合 RC（${slot.label}）`
+          : prev.name,
+        referencePlane: slot.thermalPathMode === 'pad_ambient' ? 'pad' : 'junction',
+        padToAmbientLadders: nextLadders,
+      };
+    });
+    onNotify(
+      applyAll
+        ? `已将热阻页「${slot.label}」填入全部 ${rcModel.sourceIds.length} 个焊盘 RC 梯形网络。`
+        : `已将热阻页「${slot.label}」填入 ${rcAssignTargetId} 焊盘 RC 梯形网络。`,
+      'info',
+    );
+  };
+
+  const handleApplyQuickPackagePreset = () => {
+    const preset = DEFAULT_PACKAGE_RC_PRESETS[0];
+    const next: Partial<Record<ThermalSourceId, PackageRcModel>> = {};
+    for (const id of sourceIds) next[id] = preset;
+    setPackageModels(next);
+    onNotify(`已一键为全部 ${sourceIds.length} 颗 MOS 载入默认 4阶 Cauer 结→焊盘模型 (${preset.name})。`, 'info');
+  };
+
+  const handleParseSteadyMatrix = () => {
+    if (!matrixPasteText.trim()) return;
+    const parsed = parseSteadyMatrixText(
+      matrixPasteText,
+      topology,
+      `导入 ${sourceIds.length}×${sourceIds.length} 焊盘稳态矩阵 Rθ`,
+    );
+    if (!parsed.ok || !parsed.model) {
+      onNotify(`矩阵解析失败：${parsed.error || '格式无效'}`, 'error');
+      return;
+    }
+    setSteadyModel(parsed.model);
+    onNotify(`已导入 ${parsed.model.sourceIds.length}×${parsed.model.sourceIds.length} 稳态热阻矩阵。`, 'info');
+  };
+
+  const buildCurrentThermalJob = (jobIdPrefix = 'job'): ThermalJob => {
+    const sourceBindings: Record<string, SourcePowerBinding> = {};
+    for (const id of sourceIds) {
+      const pid = powerBindings[id];
+      const pm = pid ? powerModels.find((m) => m.id === pid) : undefined;
+      sourceBindings[id] = {
+        sourceId: id,
+        mode: pm ? 'temp_model' : 'fixed',
+        powerModel: pm ?? null,
+        tempLimitC: tempLimitsC[id] ?? 150,
+      };
+    }
+    return {
+      jobId: `${jobIdPrefix}_${Date.now()}`,
+      model: activeModel,
+      packageModels,
+      sourceBindings,
+      stages,
+      options: {
+        mode: effectiveMode,
+        tAmbC,
+        cycles: effectiveMode === 'steady' ? 1 : Math.max(1, Math.round(cycles)),
+        enableElectroThermalFeedback,
+      },
+    };
+  };
+
+  const handleRunSimulation = () => {
+    setErrorMsg(null);
+    const job = buildCurrentThermalJob('job');
+
+    const validation = validateThermalJob(job);
+    if (!validation.valid) {
+      const msg = validation.issues
+        .filter((i) => i.severity === 'error')
+        .map((i) => i.message)
+        .join('；');
+      setErrorMsg(msg);
+      onNotify(`参数校验未通过：${msg}`, 'error');
+      return;
+    }
+
+    const t0 = performance.now();
+    const res = solveThermalJob(job);
+    setSolveMs(performance.now() - t0);
+    if (!res.valid) {
+      const msg = res.errors.join('；') || '求解失败';
+      setErrorMsg(msg);
+      onNotify(`热仿真求解失败：${msg}`, 'error');
+      return;
+    }
+    setResult(res);
+    if (res.thermalRunawayDetected) {
+      onNotify('警告：检测到电热正反馈热失控风险，已安全截断求解。', 'warn');
+    } else {
+      onNotify(
+        `多热源热仿真完成 · 最热点 ${res.hotspotSourceId ?? '--'} (${res.hotspotMetric === 'junction' ? 'Tj' : 'Tpad'}) = ${res.hotspotTempC.toFixed(1)} °C`,
+        'info',
+      );
+    }
+  };
+
+  const handleImportStageFromScope = () => {
+    const tab = getActiveScopeTab?.();
+    if (!tab) {
+      onNotify('当前示波器没有打开的波形标签页，请先在示波器加载功率波形。', 'warn');
+      return;
+    }
+    const chList = Object.values(tab.channels);
+    if (chList.length === 0) {
+      onNotify('当前示波器标签页为空，没有可提取的波形通道。', 'warn');
+      return;
+    }
+    // Priority: X1/X2 cursors if enabled & span > 0 -> current viewport timeRangeSec / index bounds -> full trace range
+    let t0 = Number.POSITIVE_INFINITY;
+    let t1 = Number.NEGATIVE_INFINITY;
+    for (const ch of chList) {
+      if (ch.t.length > 0) {
+        if (ch.t[0] < t0) t0 = ch.t[0];
+        if (ch.t[ch.t.length - 1] > t1) t1 = ch.t[ch.t.length - 1];
+      }
+    }
+    if (!Number.isFinite(t0) || !Number.isFinite(t1)) {
+      t0 = 0;
+      t1 = 0;
+    }
+
+    if (
+      tab.cursors.enabled &&
+      tab.cursors.mode !== 'off' &&
+      tab.cursors.mode !== 'y' &&
+      tab.cursors.x1 !== null &&
+      tab.cursors.x2 !== null &&
+      Math.abs(tab.cursors.x2 - tab.cursors.x1) > 0
+    ) {
+      t0 = Math.min(tab.cursors.x1, tab.cursors.x2);
+      t1 = Math.max(tab.cursors.x1, tab.cursors.x2);
+    } else if (
+      tab.view.timeRangeSec &&
+      Number.isFinite(tab.view.timeRangeSec.start) &&
+      Number.isFinite(tab.view.timeRangeSec.end) &&
+      tab.view.timeRangeSec.end > tab.view.timeRangeSec.start
+    ) {
+      t0 = tab.view.timeRangeSec.start;
+      t1 = tab.view.timeRangeSec.end;
+    } else {
+      const refCh = chList.find((c) => c.t.length > 1);
+      if (refCh) {
+        const sIdx = Math.max(0, Math.min(refCh.t.length - 1, Math.floor(tab.view.startIndex)));
+        const eIdx = Math.max(0, Math.min(refCh.t.length - 1, Math.ceil(tab.view.endIndex)));
+        if (eIdx > sIdx && refCh.t[eIdx] > refCh.t[sIdx]) {
+          t0 = refCh.t[sIdx];
+          t1 = refCh.t[eIdx];
+        }
+      }
+    }
+
+    const extracted = extractMissionStageFromScopeChannels({
+      channels: chList.map((ch) => ({
+        name: ch.name,
+        unit: ch.unit,
+        t: ch.t,
+        v: ch.v,
+      })),
+      windowStartSec: t0,
+      windowEndSec: t1,
+      sourceIds,
+    });
+
+    if (!extracted.valid || !extracted.stage) {
+      onNotify(extracted.errors.join('；') || '未能从示波器选区提取功率阶段。', 'warn');
+      return;
+    }
+
+    const extractedStage = extracted.stage;
+    const adjustedModelScale: Partial<Record<ThermalSourceId, number>> = {
+      ...(extractedStage.modelScale || {}),
+    };
+    for (const sid of sourceIds) {
+      const pid = powerBindings[sid];
+      const pm = pid ? powerModels.find((m) => m.id === pid) : undefined;
+      if (pm) {
+        const baseW = evaluatePowerAtTemp(pm, tAmbC).powerW;
+        const measuredW = extractedStage.fixedPowerW[sid] ?? 0;
+        adjustedModelScale[sid] =
+          baseW > 1e-6 ? Math.max(0, Number((measuredW / baseW).toFixed(4))) : 0;
+      }
+    }
+    const finalStage: ThermalPowerStage = {
+      ...extractedStage,
+      modelScale: adjustedModelScale,
+    };
+
+    setStages((prev) => [...prev, finalStage]);
+    onNotify(
+      `已从示波器选区提取功率阶段「${finalStage.label}」：总能量 ${extracted.totalEnergyJ.toFixed(3)} J（匹配 ${extracted.matchedChannels.length} 路${boundPowerCount > 0 ? '，已按已绑定的 P(T) 模型自动对齐初始倍率' : ''}）。`,
+      'info',
+    );
+  };
+
+  const handleExportProjectJson = () => {
+    const job = buildCurrentThermalJob('export');
+    const jsonText = serializeThermalProject({
+      name: `WAVE_${topology}_${modelKind}`,
+      model: job.model,
+      packageModels: job.packageModels ?? {},
+      sourceBindings: job.sourceBindings,
+      stages: job.stages,
+      options: job.options,
+      savedPowerModels: powerModels,
+    });
+    const blob = new Blob([jsonText], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `wave_thermal_project_${topology}_${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 500);
+    onNotify('已导出多热源热仿真工程 JSON（含热模型、4阶封装 RC、任务剖面与 P(T) 曲线）。', 'info');
+  };
+
+  const handleImportProjectJson = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = parseThermalProject(text);
+      if (!parsed.ok || !parsed.project) {
+        onNotify(`工程导入被拦截：${parsed.errors.join('；')}`, 'error');
+        return;
+      }
+      const proj = parsed.project;
+      if (proj.savedPowerModels && proj.savedPowerModels.length > 0) {
+        thermalSimHub.pushPowerModelsBatch(proj.savedPowerModels);
+      }
+      setTopology(proj.model.topology);
+      setModelKind(proj.model.kind);
+      if (proj.model.kind === 'rc_network') setRcModel(proj.model);
+      else if (proj.model.kind === 'steady_matrix') setSteadyModel(proj.model);
+      else setStepModel(proj.model);
+      setPackageModels(proj.packageModels || {});
+      setStages(proj.stages);
+      setMode(proj.options.mode);
+      setTAmbC(proj.options.tAmbC);
+      setCycles(proj.options.cycles);
+      setEnableElectroThermalFeedback(proj.options.enableElectroThermalFeedback);
+      const nextBindings: Partial<Record<ThermalSourceId, string>> = {};
+      const nextLimits: Partial<Record<ThermalSourceId, number>> = {};
+      for (const sid of proj.model.sourceIds) {
+        const b = proj.sourceBindings[sid];
+        if (b?.mode === 'temp_model' && b.powerModel) {
+          thermalSimHub.pushPowerModel(b.powerModel);
+          nextBindings[sid] = b.powerModel.id;
+        }
+        if (b?.tempLimitC !== undefined) {
+          nextLimits[sid] = b.tempLimitC;
+        }
+      }
+      setPowerBindings(nextBindings);
+      setTempLimitsC(nextLimits);
+      setResult(null);
+      onNotify(`已成功载入热仿真工程「${proj.name}」（schema ${proj.schemaVersion}）。`, 'info');
+    } catch (err) {
+      onNotify(`读取工程 JSON 失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+    } finally {
+      e.target.value = '';
+    }
+  };
+
+  const handleRunCandidateComparison = () => {
+    if (powerModels.length === 0) {
+      onNotify('请先从 MOS 选型台点击「多管送热对比」或从损耗页推送至少 1 个 P(T) 模型。', 'warn');
+      return;
+    }
+    const baseJob = buildCurrentThermalJob('cmp');
+    const items = powerModels.map((m) => ({
+      id: m.id,
+      label: m.name,
+      devicePartNumber: m.devicePartNumber,
+      powerModel: m,
+    }));
+    const cmp = runCandidateThermalComparison(baseJob, items);
+    setCompareResult(cmp);
+    setShowAdvancedTools(true);
+    setAdvancedTab('compare');
+    if (cmp.valid && cmp.rows.length > 0) {
+      const best = cmp.rows[0];
+      const peakT = best.tJPeakC ?? best.tPadPeakC;
+      onNotify(
+        `已完成 ${cmp.rows.length} 颗候选 MOS 同板热对比 · 最优：${best.devicePartNumber || best.label}（峰值 ${peakT.toFixed(1)} °C）。`,
+        'info',
+      );
+    } else {
+      onNotify('多管热对比未能得到有效结果，请检查任务剖面与模型配置。', 'warn');
+    }
+  };
+
+  const handleLookupAllowablePower = () => {
+    const job = buildCurrentThermalJob('allow_p');
+    const res = lookupAllowablePowerScale(job, targetLimitC);
+    setAllowablePowerRes(res);
+    setShowAdvancedTools(true);
+    setAdvancedTab('allowable');
+    onNotify(res.note, res.valid ? 'info' : 'warn');
+  };
+
+  const handleLookupAllowableDuration = () => {
+    const job = buildCurrentThermalJob('allow_t');
+    const res = lookupAllowablePulseDuration(job, targetLimitC);
+    setAllowableDurRes(res);
+    setShowAdvancedTools(true);
+    setAdvancedTab('allowable');
+    onNotify(res.note, res.valid ? 'info' : 'warn');
+  };
+
+  const handlePushToScope = () => {
+    if (!result) {
+      onNotify('请先运行热仿真计算。', 'warn');
+      return;
+    }
+    const tab = buildThermalResultScopeTab(result);
+    onPushTabToScope(tab);
+    onNotify(
+      `已推送 ${Object.keys(tab.channels).length} 条多热源温升/功耗波形至示波器新标签页「${tab.fileName}」。`,
+      'info',
+    );
+  };
+
+  const configuredPkgCount = useMemo(
+    () => sourceIds.filter((id) => Boolean(packageModels[id])).length,
+    [sourceIds, packageModels],
+  );
+
+  const boundPowerCount = useMemo(
+    () => sourceIds.filter((id) => Boolean(powerBindings[id])).length,
+    [sourceIds, powerBindings],
+  );
+
+  const modalSources = useMemo(
+    () =>
+      sourceIds.map((id) => ({
+        id,
+        label: TOPOLOGY_SOURCE_LABELS[id]?.role || id,
+      })),
+    [sourceIds],
+  );
+
+  const hasAnyJunctionInResult = useMemo(
+    () => Boolean(result && result.summaries.some((s) => s.hasJunctionModel && s.tJPeakC !== null)),
+    [result],
+  );
+
+  return (
+    <div className="space-y-2.5 text-xs">
+      {/* Top Control Strip */}
+      <div className="bg-well border border-line rounded-sm p-2.5 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex items-center bg-panel border border-line rounded-xs p-0.5">
+            <button
+              type="button"
+              onClick={() => handleTopologyChange('full_bridge_4')}
+              className={`px-2 py-0.5 rounded-xs text-[11px] font-medium cursor-pointer ${
+                topology === 'full_bridge_4'
+                  ? 'bg-accent text-slate-950 font-semibold'
+                  : 'text-fg-secondary hover:text-fg'
+              }`}
+            >
+              四管全桥 (Q1~Q4)
+            </button>
+            <button
+              type="button"
+              onClick={() => handleTopologyChange('foc_6')}
+              className={`px-2 py-0.5 rounded-xs text-[11px] font-medium cursor-pointer ${
+                topology === 'foc_6'
+                  ? 'bg-accent text-slate-950 font-semibold'
+                  : 'text-fg-secondary hover:text-fg'
+              }`}
+            >
+              六管 FOC (AH~CL)
+            </button>
+          </div>
+
+          <select
+            value={modelKind}
+            onChange={(e) =>
+              handleModelKindChange(e.target.value as 'rc_network' | 'step_response' | 'steady_matrix')
+            }
+            aria-label="热耦合模型类型"
+            className="bg-panel border border-line rounded-xs px-2 py-1 text-[11px] font-mono text-fg"
+          >
+            <option value="rc_network">物理耦合 RC 网络（含热阻页导入）</option>
+            <option value="step_response">瞬态阶跃响应矩阵 Zθ(t)</option>
+            <option value="steady_matrix">稳态热阻矩阵 Rθ (K/W)</option>
+          </select>
+
+          <label className="inline-flex items-center gap-1 text-[11px] font-mono text-fg-secondary">
+            <span>Tamb</span>
+            <input
+              type="number"
+              step="1"
+              value={tAmbC}
+              onChange={(e) => setTAmbC(parseFloat(e.target.value) || 25)}
+              className="w-14 bg-panel border border-line rounded-xs px-1.5 py-0.5 text-fg text-center"
+            />
+            <span className="text-fg-muted">°C</span>
+          </label>
+
+          <div className="inline-flex items-center bg-panel border border-line rounded-xs p-0.5 font-mono text-[10.5px]">
+            <button
+              type="button"
+              disabled={modelKind === 'steady_matrix'}
+              onClick={() => setMode('transient')}
+              className={`px-2 py-0.5 rounded-xs cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                effectiveMode === 'transient'
+                  ? 'bg-cyan-600 text-slate-950 font-semibold'
+                  : 'text-fg-secondary'
+              }`}
+            >
+              瞬态
+            </button>
+            <button
+              type="button"
+              onClick={() => setMode('steady')}
+              className={`px-2 py-0.5 rounded-xs cursor-pointer ${
+                effectiveMode === 'steady'
+                  ? 'bg-cyan-600 text-slate-950 font-semibold'
+                  : 'text-fg-secondary'
+              }`}
+            >
+              稳态
+            </button>
+          </div>
+
+          {effectiveMode === 'transient' && (
+            <label className="inline-flex items-center gap-1 text-[11px] font-mono text-fg-secondary">
+              <span>循环</span>
+              <input
+                type="number"
+                min={1}
+                max={20}
+                value={cycles}
+                onChange={(e) => setCycles(Math.max(1, Math.min(20, parseInt(e.target.value, 10) || 1)))}
+                className="w-11 bg-panel border border-line rounded-xs px-1 py-0.5 text-fg text-center"
+              />
+            </label>
+          )}
+
+          <label
+            className="inline-flex items-center gap-1 text-[11px] text-fg cursor-pointer select-none"
+            title="开启后，在每个求解时间步内根据当前结温/焊盘温度实时查表 P(T) 并迭代收敛，准确模拟 Rds(on) 随温升导致的功耗抬升与热失控"
+          >
+            <input
+              type="checkbox"
+              checked={enableElectroThermalFeedback}
+              onChange={(e) => setEnableElectroThermalFeedback(e.target.checked)}
+              className="accent-cyan-400 cursor-pointer"
+            />
+            <span>电热闭环 P(T)</span>
+          </label>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => {
+              setPkgModalTarget('ALL');
+              setPkgModalOpen(true);
+            }}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-elevated hover:bg-hover border border-cyan-600/60 text-cyan-200 rounded-xs text-[11px] font-medium cursor-pointer"
+          >
+            <Layers className="w-3.5 h-3.5" />
+            <span>4阶 RC 结-焊盘</span>
+            <span className="font-mono text-[10px] px-1 rounded-xs bg-panel border border-line text-fg-secondary">
+              {configuredPkgCount > 0 ? `${configuredPkgCount}/${sourceIds.length}` : '仅焊盘'}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowMatrixEditor((v) => !v)}
+            className={`inline-flex items-center gap-1 px-2.5 py-1 border rounded-xs text-[11px] cursor-pointer ${
+              showMatrixEditor
+                ? 'bg-accent/15 border-accent text-accent font-medium'
+                : 'bg-elevated hover:bg-hover border-line text-fg-secondary'
+            }`}
+          >
+            <Grid className="w-3.5 h-3.5" />
+            <span>热耦合矩阵</span>
+            {extractedRcSlots.length > 0 && (
+              <span className="font-mono text-[9.5px] px-1 rounded-xs bg-emerald-500/20 text-emerald-300">
+                +{extractedRcSlots.length} RC
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowAdvancedTools((v) => !v)}
+            className={`inline-flex items-center gap-1 px-2.5 py-1 border rounded-xs text-[11px] cursor-pointer ${
+              showAdvancedTools
+                ? 'bg-indigo-950/60 border-indigo-400/70 text-indigo-200 font-medium'
+                : 'bg-elevated hover:bg-hover border-line text-fg-secondary'
+            }`}
+            title="同板多管热对比 & 目标温度反查许用功率/许用脉冲时长"
+          >
+            <Gauge className="w-3.5 h-3.5 text-indigo-300" />
+            <span>多管对比 / 反查</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleExportProjectJson}
+            title="导出当前多热源仿真配置为可移植 JSON 工程文件"
+            className="inline-flex items-center gap-1 px-2 py-1 bg-elevated hover:bg-hover border border-line text-fg-secondary rounded-xs text-[11px] cursor-pointer"
+          >
+            <Download className="w-3 h-3" />
+            <span>导出工程</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => projectFileInputRef.current?.click()}
+            title="导入先前保存的多热源仿真工程 JSON（严格校验 schemaVersion）"
+            className="inline-flex items-center gap-1 px-2 py-1 bg-elevated hover:bg-hover border border-line text-fg-secondary rounded-xs text-[11px] cursor-pointer"
+          >
+            <Upload className="w-3 h-3" />
+            <span>导入工程</span>
+          </button>
+          <input
+            ref={projectFileInputRef}
+            type="file"
+            accept=".json,application/json"
+            onChange={handleImportProjectJson}
+            className="hidden"
+          />
+
+          <button
+            type="button"
+            onClick={handleRunSimulation}
+            className="wvp-btn-primary inline-flex items-center gap-1.5 px-3 py-1 rounded-xs text-[11px] font-semibold cursor-pointer"
+          >
+            <Play className="w-3.5 h-3.5" />
+            <span>运行仿真</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handlePushToScope}
+            disabled={!result}
+            className="inline-flex items-center gap-1 px-2.5 py-1 bg-emerald-950/60 hover:bg-emerald-900/70 disabled:opacity-40 border border-emerald-600/60 text-emerald-200 rounded-xs text-[11px] cursor-pointer disabled:cursor-not-allowed"
+          >
+            <ArrowUpRight className="w-3.5 h-3.5" />
+            <span>Push 到示波器</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Collapsible Thermal Matrix / Coupled RC Editor */}
+      {showMatrixEditor && (
+        <div className="bg-well border border-line-strong rounded-sm p-3 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-1.5 border-b border-line">
+            <span className="text-[11px] font-semibold text-accent">
+              热耦合矩阵与焊盘 RC 网络编辑（当前：{activeModel.name}）
+            </span>
+            <span className="text-[10px] font-mono text-fg-muted">
+              参考测点：{activeModel.referencePlane === 'pad' ? '焊盘 Pad（可叠加 4阶结-焊盘模型）' : '结温 Junction'}
+            </span>
+          </div>
+
+          {modelKind === 'rc_network' && (
+            <div className="space-y-2.5">
+              {/* Extracted RC Slots from Tab 1 */}
+              <div className="bg-panel border border-line rounded-xs p-2 space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[10.5px] font-semibold text-emerald-300">
+                    来自「1. 热阻」页反演的实测 RC 模型（{extractedRcSlots.length} 个可用）
+                  </span>
+                  <div className="flex items-center gap-1.5 text-[10px] font-mono">
+                    <span className="text-fg-muted">单管填入目标：</span>
+                    <select
+                      value={rcAssignTargetId}
+                      onChange={(e) => setRcAssignTargetId(e.target.value as ThermalSourceId)}
+                      className="bg-well border border-line rounded-xs px-1.5 py-0.5 text-fg"
+                    >
+                      {sourceIds.map((id) => (
+                        <option key={id} value={id}>{id}</option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+                {extractedRcSlots.length === 0 ? (
+                  <p className="text-[10px] font-mono text-fg-muted">
+                    暂无从热阻页送入的 RC 模型。请在「1. 热阻」页运行反演后点击「填入多热源矩阵」，当前默认使用内置实测级 PCB 耦合 RC 网络。
+                  </p>
+                ) : (
+                  <div className="space-y-1">
+                    {extractedRcSlots.map((slot) => (
+                      <div
+                        key={slot.id}
+                        className="flex flex-wrap items-center justify-between gap-2 bg-well border border-line rounded-xs px-2 py-1 font-mono text-[10px]"
+                      >
+                        <div className="min-w-0">
+                          <span className="text-fg font-semibold">{slot.label}</span>
+                          <span className="text-fg-muted ml-2">
+                            {slot.cauerStages.length}阶 Cauer · Rth = {slot.totalRthKPerW.toFixed(3)} K/W ·{' '}
+                            {slot.thermalPathMode === 'pad_ambient' ? '焊盘→环境' : '结→环境'}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleApplyExtractedRcSlot(slot, true)}
+                            className="px-2 py-0.5 bg-emerald-950/60 hover:bg-emerald-900/70 border border-emerald-600/60 text-emerald-200 rounded-xs cursor-pointer"
+                          >
+                            一键填入全部焊盘
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleApplyExtractedRcSlot(slot, false)}
+                            className="px-2 py-0.5 bg-elevated hover:bg-hover border border-line text-cyan-300 rounded-xs cursor-pointer"
+                          >
+                            仅填入 {rcAssignTargetId}
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Pad Self-Ladders & Lateral Coupling */}
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5">
+                <div className="bg-panel border border-line rounded-xs p-2 space-y-1.5">
+                  <div className="text-[10.5px] font-semibold text-fg">各焊盘对地自热阻梯形（Pad → Ambient）</div>
+                  <div className="space-y-1 max-h-40 overflow-y-auto font-mono text-[10px]">
+                    {rcModel.sourceIds.map((id) => {
+                      const ladder = rcModel.padToAmbientLadders[id] ?? [];
+                      const sumR = ladder.reduce((acc, s) => acc + s.r, 0);
+                      return (
+                        <div key={id} className="flex items-center justify-between gap-2 bg-well border border-line/70 rounded-xs px-2 py-1">
+                          <span className="font-semibold text-cyan-300 w-10 shrink-0">{id}</span>
+                          <span className="text-fg-secondary truncate flex-1">
+                            {ladder.map((s, i) => `R${i + 1}=${s.r.toFixed(2)},C${i + 1}=${s.c.toFixed(2)}`).join(' | ')}
+                          </span>
+                          <span className="text-emerald-300 shrink-0">ΣR={sumR.toFixed(2)} K/W</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="bg-panel border border-line rounded-xs p-2 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10.5px] font-semibold text-fg">焊盘间 PCB 横向热耦合电阻 R_ij (K/W)</span>
+                    <button
+                      type="button"
+                      onClick={() => setRcModel(createDefaultCoupledRcModel(topology))}
+                      className="text-[10px] font-mono text-cyan-300 hover:underline cursor-pointer"
+                    >
+                      重置默认耦合
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5 max-h-40 overflow-y-auto font-mono text-[10px]">
+                    {rcModel.couplingBranches.map((edge, idx) => (
+                      <div key={`${edge.from}-${edge.to}-${idx}`} className="flex items-center justify-between gap-1 bg-well border border-line/70 rounded-xs px-2 py-1">
+                        <span className="text-fg-secondary whitespace-nowrap">
+                          {edge.from} ↔ {edge.to}
+                        </span>
+                        <input
+                          type="number"
+                          step="0.5"
+                          min="0.1"
+                          value={edge.rKPerW}
+                          onChange={(e) => {
+                            const val = parseFloat(e.target.value);
+                            setRcModel((prev) => ({
+                              ...prev,
+                              couplingBranches: prev.couplingBranches.map((c, i) =>
+                                i === idx ? { ...c, rKPerW: Number.isFinite(val) && val > 0 ? val : c.rKPerW } : c,
+                              ),
+                            }));
+                          }}
+                          className="w-16 bg-panel border border-line rounded-xs px-1 py-0.5 text-fg text-right"
+                        />
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {modelKind === 'steady_matrix' && (
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[10.5px] text-fg-secondary">
+                  直接编辑 N×N 热阻矩阵 Rθ (K/W)，或粘贴 CSV/TSV（如实测互热阻矩阵）：
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setSteadyModel(createSteadyMatrixForTopology(topology))}
+                  className="px-2 py-0.5 bg-elevated hover:bg-hover border border-line text-cyan-300 rounded-xs text-[10px] font-mono cursor-pointer"
+                >
+                  载入默认 {sourceIds.length}×{sourceIds.length} 矩阵
+                </button>
+              </div>
+              <div className="overflow-x-auto border border-line rounded-xs">
+                <table className="w-full text-left font-mono text-[10.5px] tabular-nums">
+                  <thead className="bg-panel border-b border-line text-fg-muted">
+                    <tr>
+                      <th className="px-2 py-1">目标 \ 热源</th>
+                      {steadyModel.sourceIds.map((id) => (
+                        <th key={id} className="px-2 py-1 text-right">{id}</th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-line/60">
+                    {steadyModel.sourceIds.map((rowId, r) => (
+                      <tr key={rowId}>
+                        <td className="px-2 py-1 font-semibold text-cyan-300">{rowId}</td>
+                        {steadyModel.sourceIds.map((colId, c) => (
+                          <td key={colId} className="px-1.5 py-0.5 text-right">
+                            <input
+                              type="number"
+                              step="0.1"
+                              min="0"
+                              value={steadyModel.matrixKPerW[r]?.[c] ?? 0}
+                              onChange={(e) => {
+                                const v = parseFloat(e.target.value);
+                                setSteadyModel((prev) => ({
+                                  ...prev,
+                                  matrixKPerW: prev.matrixKPerW.map((row, ri) =>
+                                    ri === r
+                                      ? row.map((cell, ci) => (ci === c ? (Number.isFinite(v) ? v : 0) : cell))
+                                      : row,
+                                  ),
+                                }));
+                              }}
+                              className={`w-16 bg-panel border rounded-xs px-1 py-0.5 text-right ${
+                                r === c ? 'border-cyan-600/50 text-fg font-semibold' : 'border-line text-fg-secondary'
+                              }`}
+                            />
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <div className="flex items-start gap-2">
+                <textarea
+                  rows={2}
+                  value={matrixPasteText}
+                  onChange={(e) => setMatrixPasteText(e.target.value)}
+                  placeholder="粘贴 CSV/TSV 矩阵（可选首行表头 Q1,Q2,Q3,Q4），例如：15,5,3,2 ..."
+                  className="flex-1 bg-stage border border-line rounded-xs p-1.5 font-mono text-[10px] text-fg"
+                />
+                <button
+                  type="button"
+                  onClick={handleParseSteadyMatrix}
+                  className="px-2.5 py-1.5 bg-elevated hover:bg-hover border border-line text-accent rounded-xs text-[10.5px] font-mono cursor-pointer shrink-0"
+                >
+                  解析导入
+                </button>
+              </div>
+            </div>
+          )}
+
+          {modelKind === 'step_response' && (
+            <div className="flex flex-wrap items-center justify-between gap-2 bg-panel border border-line rounded-xs p-2 font-mono text-[10.5px]">
+              <span className="text-fg-secondary">
+                已加载 {stepModel.name}（{stepModel.sourceIds.length}×{stepModel.sourceIds.length} 自/互阶跃曲线，{stepModel.timeSec.length} 时间点，支持精确加热+冷却叠加）。
+              </span>
+              <button
+                type="button"
+                onClick={() =>
+                  setStepModel(createReference4MosMatrixModel('step_response') as StepResponseThermalModel)
+                }
+                className="px-2 py-0.5 bg-elevated hover:bg-hover border border-line text-cyan-300 rounded-xs cursor-pointer"
+              >
+                重置标准 4管 Zθ(t)
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {errorMsg && (
+        <div className="flex items-center gap-2 px-3 py-2 bg-rose-950/60 border border-rose-500/60 text-rose-200 rounded-sm font-mono text-[11px]">
+          <AlertTriangle className="w-4 h-4 shrink-0" />
+          <span>{errorMsg}</span>
+        </div>
+      )}
+
+      {/* Main 2-Column Layout */}
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-2.5 items-start">
+        {/* Left Column: Heat Sources, Power Models & 4-Stage Package RC */}
+        <div className="xl:col-span-5 space-y-2.5">
+          <div className="bg-well border border-line rounded-sm p-2.5 space-y-2">
+            <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-line">
+              <div className="flex items-center gap-1.5">
+                <Cpu className="w-3.5 h-3.5 text-cyan-300" />
+                <span className="text-[11px] font-semibold text-fg">
+                  热源与功耗模型绑定（{sourceIds.length} 管）
+                </span>
+              </div>
+              <span className="font-mono text-[10px] text-fg-muted">
+                已收 {powerModels.length} 个 P(T)
+              </span>
+            </div>
+
+            {powerModels.length > 0 ? (
+              <div className="flex items-center gap-1.5 bg-panel border border-line rounded-xs p-1.5">
+                <select
+                  value={bulkPowerModelId}
+                  onChange={(e) => setBulkPowerModelId(e.target.value)}
+                  className="flex-1 min-w-0 bg-well border border-line rounded-xs px-1.5 py-1 text-[10.5px] font-mono text-fg"
+                >
+                  {powerModels.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.name} ({evaluatePowerAtTemp(m, 25).powerW.toFixed(2)}W@25°C → {evaluatePowerAtTemp(m, 125).powerW.toFixed(2)}W@125°C)
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  onClick={handleBindPowerToAll}
+                  className="px-2 py-1 bg-cyan-950/70 hover:bg-cyan-900/70 border border-cyan-500/60 text-cyan-200 rounded-xs text-[10px] font-mono whitespace-nowrap cursor-pointer shrink-0"
+                >
+                  一键绑定全部
+                </button>
+              </div>
+            ) : (
+              <div className="bg-panel border border-line rounded-xs px-2 py-1.5 text-[10px] font-mono text-fg-muted leading-relaxed">
+                提示：可在「4. 损耗」页从多温功率波形直提 P(T)，或在「MOS 选型台」点击「送热仿真 P(T)」自动同步到此列表；未绑定时按右侧固定功耗 (W) 求解。
+              </div>
+            )}
+
+            {configuredPkgCount === 0 && (
+              <div className="flex items-center justify-between gap-2 bg-panel border border-amber-500/30 rounded-xs px-2 py-1.5 text-[10px] font-mono">
+                <span className="text-amber-200/90">
+                  当前仅算焊盘 T_pad（Tj = N/A）；可一键挂接 4阶结→焊盘 RC。
+                </span>
+                <button
+                  type="button"
+                  onClick={handleApplyQuickPackagePreset}
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 bg-elevated hover:bg-hover border border-line text-cyan-300 rounded-xs whitespace-nowrap cursor-pointer shrink-0"
+                >
+                  <Sparkles className="w-2.5 h-2.5" />
+                  一键挂默认4阶
+                </button>
+              </div>
+            )}
+
+            <div className="space-y-1.5">
+              {sourceIds.map((id, idx) => {
+                const pkg = packageModels[id];
+                const boundId = powerBindings[id] || '';
+                const boundModel = boundId ? powerModels.find((m) => m.id === boundId) : undefined;
+                const limitC = tempLimitsC[id] ?? 150;
+                const meta = TOPOLOGY_SOURCE_LABELS[id];
+                return (
+                  <div key={id} className="bg-panel border border-line rounded-xs p-2 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span
+                          className="w-2 h-2 rounded-full shrink-0"
+                          style={{ backgroundColor: TRACE_COLORS[idx % TRACE_COLORS.length] }}
+                        />
+                        <span className="font-mono font-semibold text-fg text-[11px]">{id}</span>
+                        <span className="text-[10px] text-fg-muted truncate">
+                          {meta ? `${meta.role} · ${meta.defaultPad}` : ''}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPkgModalTarget(id);
+                            setPkgModalOpen(true);
+                          }}
+                          title="单独为该 MOS 导入或编辑 4阶 结→焊盘 RC 模型"
+                          className={`px-1.5 py-0.5 rounded-xs font-mono text-[9.5px] border cursor-pointer ${
+                            pkg
+                              ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                              : 'bg-well border-line text-fg-muted hover:text-fg'
+                          }`}
+                        >
+                          {pkg ? `4阶 ${pkg.totalRthKPerW.toFixed(2)}K/W` : '+ 4阶结RC'}
+                        </button>
+                        <label className="inline-flex items-center gap-1 text-[10px] font-mono text-fg-muted">
+                          <span>限</span>
+                          <input
+                            type="number"
+                            step="5"
+                            value={limitC}
+                            onChange={(e) => {
+                              const v = parseFloat(e.target.value);
+                              setTempLimitsC((prev) => ({
+                                ...prev,
+                                [id]: Number.isFinite(v) ? v : 150,
+                              }));
+                            }}
+                            className="w-12 bg-well border border-line rounded-xs px-1 py-0.5 text-fg text-center text-[10px]"
+                          />
+                          <span>°C</span>
+                        </label>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-[10px] font-mono text-fg-muted shrink-0">功耗源</span>
+                      <select
+                        value={boundId}
+                        onChange={(e) => handleBindPowerToOne(id, e.target.value)}
+                        className="flex-1 min-w-0 bg-well border border-line rounded-xs px-1.5 py-0.5 text-[10.5px] font-mono text-fg"
+                      >
+                        <option value="">固定功耗（右侧直接填 W）</option>
+                        {powerModels.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            [P(T)] {m.name} ({evaluatePowerAtTemp(m, 25).powerW.toFixed(2)}W→{evaluatePowerAtTemp(m, 125).powerW.toFixed(2)}W)
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    {boundModel && (
+                      <div className="text-[9.5px] font-mono text-cyan-300/90 truncate">
+                        {boundModel.conditionLabel || boundModel.source} · 右侧数值为倍率 (1.0× = 额定 P(T))
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+
+        {/* Right Column: Mission Stages + Results & Charts */}
+        <div className="xl:col-span-7 space-y-2.5">
+          {/* Mission Profile Editor */}
+          <div className="bg-well border border-line rounded-sm p-2.5 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-1.5 border-b border-line">
+              <div className="flex items-center gap-2">
+                <Activity className="w-3.5 h-3.5 text-accent" />
+                <span className="text-[11px] font-semibold text-fg">
+                  分段热任务时序（{boundPowerCount > 0 ? '绑 P(T) 管位填倍率 ×，其余填 W' : '各列单位：W'}）
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1 font-mono text-[10px]">
+                <button
+                  type="button"
+                  onClick={() => setStages(createDefaultStages(sourceIds, 'pulse_cool'))}
+                  className="px-1.5 py-0.5 bg-panel hover:bg-hover border border-line text-fg-secondary rounded-xs cursor-pointer"
+                >
+                  5s+10s
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStages(createDefaultStages(sourceIds, 'feedback_long'))}
+                  className="px-1.5 py-0.5 bg-panel hover:bg-hover border border-line text-fg-secondary rounded-xs cursor-pointer"
+                >
+                  60s+20s
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStages(createDefaultStages(sourceIds, 'stall'))}
+                  className="px-1.5 py-0.5 bg-panel hover:bg-hover border border-line text-fg-secondary rounded-xs cursor-pointer"
+                >
+                  不对称堵转
+                </button>
+                {getActiveScopeTab && (
+                  <button
+                    type="button"
+                    onClick={handleImportStageFromScope}
+                    title="从主示波器当前标签页的 X1~X2 选区（或当前视窗）积分功率通道，按焦耳守恒追加为一个热任务阶段"
+                    className="inline-flex items-center gap-1 px-2 py-0.5 bg-cyan-950/60 hover:bg-cyan-900/60 border border-cyan-500/60 text-cyan-200 rounded-xs cursor-pointer"
+                  >
+                    <Activity className="w-3 h-3" />
+                    从示波器选区取功率
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    const last = stages[stages.length - 1];
+                    setStages((prev) => [
+                      ...prev,
+                      {
+                        id: `st_${Date.now()}`,
+                        label: `阶段 ${prev.length + 1}`,
+                        durationSec: 10,
+                        fixedPowerW: { ...(last?.fixedPowerW ?? {}) },
+                        modelScale: { ...(last?.modelScale ?? {}) },
+                      },
+                    ]);
+                  }}
+                  className="inline-flex items-center gap-0.5 px-2 py-0.5 bg-elevated hover:bg-hover border border-line text-accent rounded-xs cursor-pointer"
+                >
+                  <Plus className="w-3 h-3" />
+                  新增阶段
+                </button>
+              </div>
+            </div>
+
+            <div className="overflow-x-auto border border-line rounded-xs">
+              <table className="w-full text-left font-mono text-[10.5px] tabular-nums">
+                <thead className="bg-panel border-b border-line text-fg-muted text-[10px]">
+                  <tr>
+                    <th className="px-2 py-1">阶段名称</th>
+                    <th className="px-1.5 py-1 w-20">时长(s)</th>
+                    {sourceIds.map((id) => (
+                      <th key={id} className="px-1.5 py-1 text-right">
+                        {id}
+                        <span className="text-[9px] text-fg-muted ml-0.5">
+                          {powerBindings[id] ? '(×)' : '(W)'}
+                        </span>
+                      </th>
+                    ))}
+                    <th className="px-1.5 py-1 w-14 text-center">操作</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-line/60">
+                  {stages.map((st, sIdx) => (
+                    <tr key={st.id} className="hover:bg-hover/20">
+                      <td className="px-1.5 py-1">
+                        <input
+                          type="text"
+                          value={st.label}
+                          onChange={(e) =>
+                            setStages((prev) =>
+                              prev.map((row, i) => (i === sIdx ? { ...row, label: e.target.value } : row)),
+                            )
+                          }
+                          className="w-28 bg-panel border border-line rounded-xs px-1.5 py-0.5 text-fg text-[10.5px]"
+                        />
+                      </td>
+                      <td className="px-1.5 py-1">
+                        <input
+                          type="number"
+                          step="0.5"
+                          min="0.01"
+                          value={st.durationSec}
+                          onChange={(e) => {
+                            const v = parseFloat(e.target.value);
+                            setStages((prev) =>
+                              prev.map((row, i) =>
+                                i === sIdx ? { ...row, durationSec: Number.isFinite(v) && v > 0 ? v : 1 } : row,
+                              ),
+                            );
+                          }}
+                          className="w-16 bg-panel border border-line rounded-xs px-1 py-0.5 text-fg text-right"
+                        />
+                      </td>
+                      {sourceIds.map((id) => {
+                        const isBound = Boolean(powerBindings[id]);
+                        const cellVal = isBound ? (st.modelScale?.[id] ?? 1) : (st.fixedPowerW[id] ?? 0);
+                        return (
+                          <td key={id} className="px-1 py-1 text-right">
+                            <input
+                              type="number"
+                              step="any"
+                              min="0"
+                              value={cellVal}
+                              onChange={(e) => {
+                                const v = parseFloat(e.target.value);
+                                const safeV = Number.isFinite(v) && v >= 0 ? v : 0;
+                                setStages((prev) =>
+                                  prev.map((row, i) => {
+                                    if (i !== sIdx) return row;
+                                    if (isBound) {
+                                      return {
+                                        ...row,
+                                        modelScale: { ...(row.modelScale ?? {}), [id]: safeV },
+                                      };
+                                    }
+                                    return {
+                                      ...row,
+                                      fixedPowerW: { ...row.fixedPowerW, [id]: safeV },
+                                    };
+                                  }),
+                                );
+                              }}
+                              className={`w-14 bg-panel border rounded-xs px-1 py-0.5 text-right ${
+                                isBound ? 'border-cyan-600/50 text-cyan-200' : 'border-line text-fg'
+                              }`}
+                            />
+                          </td>
+                        );
+                      })}
+                      <td className="px-1 py-1 text-center">
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            title="复制阶段"
+                            onClick={() =>
+                              setStages((prev) => [
+                                ...prev.slice(0, sIdx + 1),
+                                {
+                                  ...st,
+                                  id: `st_${Date.now()}_${sIdx}`,
+                                  label: `${st.label} (副本)`,
+                                  fixedPowerW: { ...st.fixedPowerW },
+                                  modelScale: { ...(st.modelScale ?? {}) },
+                                },
+                                ...prev.slice(sIdx + 1),
+                              ])
+                            }
+                            className="p-0.5 text-fg-muted hover:text-fg cursor-pointer"
+                          >
+                            <Copy className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            title="删除阶段"
+                            disabled={stages.length <= 1}
+                            onClick={() => setStages((prev) => prev.filter((_, i) => i !== sIdx))}
+                            className="p-0.5 text-fg-muted hover:text-rose-300 disabled:opacity-30 cursor-pointer disabled:cursor-not-allowed"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* Results Area */}
+          {result ? (
+            <div className="space-y-2.5">
+              {result.thermalRunawayDetected && (
+                <div className="flex items-center gap-2 px-3 py-2 bg-rose-950/70 border border-rose-500/70 text-rose-200 rounded-sm font-mono text-[11px]">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span>检测到电热正反馈热失控（超过安全截断温度），求解已安全终止。</span>
+                </div>
+              )}
+
+              {result.warnings.length > 0 && (
+                <div className="px-2.5 py-1.5 bg-amber-950/40 border border-amber-600/50 text-amber-200 rounded-sm font-mono text-[10px]">
+                  {result.warnings.join(' | ')}
+                </div>
+              )}
+
+              {/* KPI Strip */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-[11px] tabular-nums">
+                <div className="bg-well border border-line rounded-sm p-2">
+                  <div className="text-[9.5px] text-fg-muted">最热节点 / 峰值</div>
+                  <div className="text-amber-300 font-semibold mt-0.5">
+                    {result.hotspotSourceId ?? '--'} · {result.hotspotTempC.toFixed(1)} °C
+                  </div>
+                </div>
+                <div className="bg-well border border-line rounded-sm p-2">
+                  <div className="text-[9.5px] text-fg-muted">最高焊盘 T_pad</div>
+                  <div className="text-cyan-300 font-semibold mt-0.5">
+                    {Math.max(...result.summaries.map((s) => s.tPadPeakC)).toFixed(1)} °C
+                  </div>
+                </div>
+                <div className="bg-well border border-line rounded-sm p-2">
+                  <div className="text-[9.5px] text-fg-muted">最高结温 T_j</div>
+                  <div className={`font-semibold mt-0.5 ${hasAnyJunctionInResult ? 'text-rose-300' : 'text-fg-muted'}`}>
+                    {hasAnyJunctionInResult
+                      ? `${Math.max(
+                          ...result.summaries.map((s) => s.tJPeakC ?? -Infinity),
+                        ).toFixed(1)} °C`
+                      : 'N/A（仅焊盘）'}
+                  </div>
+                </div>
+                <div className="bg-well border border-line rounded-sm p-2">
+                  <div className="text-[9.5px] text-fg-muted">总能量 / 耗时</div>
+                  <div className="text-emerald-300 font-semibold mt-0.5">
+                    {result.totalInputEnergyJ.toFixed(1)} J · {solveMs.toFixed(1)} ms
+                  </div>
+                </div>
+              </div>
+
+              {/* Dual SVG Plots (transient only) */}
+              {result.mode === 'transient' && (
+                <div className="bg-well border border-line rounded-sm p-2.5">
+                  {renderDualSvgCharts(result)}
+                </div>
+              )}
+
+              {/* Per-Source Summary Table */}
+              <div className="bg-well border border-line rounded-sm overflow-hidden">
+                <div className="px-2.5 py-1.5 bg-elevated border-b border-line flex items-center justify-between text-[11px]">
+                  <span className="font-semibold text-fg">各管位热仿真明细</span>
+                  <span className="font-mono text-[10px] text-fg-muted">
+                    Tamb = {result.tAmbC.toFixed(1)} °C · {result.modelKind}
+                  </span>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left font-mono text-[10.5px] tabular-nums">
+                    <thead className="bg-panel border-b border-line text-fg-muted text-[10px]">
+                      <tr>
+                        <th className="px-2 py-1">管位</th>
+                        <th className="px-2 py-1 text-right">焊盘峰值 T_pad</th>
+                        <th className="px-2 py-1 text-right">温升 ΔT_pad</th>
+                        <th className="px-2 py-1 text-right">结温峰值 T_j</th>
+                        <th className="px-2 py-1 text-right">峰值时刻</th>
+                        <th className="px-2 py-1 text-right">功耗(初→峰)</th>
+                        <th className="px-2 py-1 text-right">温度余量</th>
+                        <th className="px-2 py-1 text-right">能量(J)</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-line/60">
+                      {result.summaries.map((s) => {
+                        const over = s.minMarginC !== null && s.minMarginC < 0;
+                        const peakTime = s.tJPeakTimeSec ?? s.tPadPeakTimeSec;
+                        return (
+                          <tr key={s.sourceId} className="hover:bg-hover/25">
+                            <td className="px-2 py-1 font-semibold text-fg">{s.sourceId}</td>
+                            <td className="px-2 py-1 text-right text-cyan-300">{s.tPadPeakC.toFixed(2)} °C</td>
+                            <td className="px-2 py-1 text-right text-fg-secondary">+{s.dTPadPeakK.toFixed(2)} K</td>
+                            <td className="px-2 py-1 text-right text-rose-300">
+                              {s.tJPeakC !== null ? `${s.tJPeakC.toFixed(2)} °C` : 'N/A'}
+                            </td>
+                            <td className="px-2 py-1 text-right text-fg-muted">{peakTime.toFixed(2)} s</td>
+                            <td className="px-2 py-1 text-right text-amber-200">
+                              {s.pStartW.toFixed(2)} → {s.pPeakW.toFixed(2)} W
+                            </td>
+                            <td
+                              className={`px-2 py-1 text-right font-semibold ${
+                                s.minMarginC === null
+                                  ? 'text-fg-muted'
+                                  : over
+                                    ? 'text-rose-400'
+                                    : 'text-emerald-300'
+                              }`}
+                            >
+                              {s.minMarginC === null
+                                ? '--'
+                                : s.minMarginC >= 0
+                                  ? `+${s.minMarginC.toFixed(1)} °C`
+                                  : `${s.minMarginC.toFixed(1)} °C`}
+                            </td>
+                            <td className="px-2 py-1 text-right text-fg-secondary">
+                              {s.totalEnergyJ.toFixed(2)}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="bg-well border border-line border-dashed rounded-sm p-6 text-center space-y-1.5">
+              <div className="text-xs font-semibold text-fg">准备就绪 · 点击右上角「运行仿真」</div>
+              <p className="text-[11px] font-mono text-fg-muted max-w-xl mx-auto leading-relaxed">
+                支持四管全桥 (Q1~Q4) 与六管 FOC (AH~CL) 多热源热耦合计算，可直接接入热阻页实测 RC、损耗页直提/分项 P(T) 或 MOS 选型台 WCCA P(T)，并可叠加 4 阶结→焊盘封装模型实现电热闭环。
+              </p>
+            </div>
+          )}
+
+          {/* Phase 2 Advanced Analysis Panel: Identical-PCB Multi-MOS Comparison & Allowable Power/Duration Lookup */}
+          {showAdvancedTools && (
+            <div className="bg-well border border-indigo-500/40 rounded-sm p-2.5 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-1.5 border-b border-line">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setAdvancedTab('compare')}
+                    className={`px-2 py-0.5 rounded-xs text-[11px] font-medium cursor-pointer ${
+                      advancedTab === 'compare'
+                        ? 'bg-indigo-600 text-white'
+                        : 'bg-panel text-fg-secondary hover:text-fg'
+                    }`}
+                  >
+                    同板多管热对比 ({powerModels.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAdvancedTab('allowable')}
+                    className={`px-2 py-0.5 rounded-xs text-[11px] font-medium cursor-pointer ${
+                      advancedTab === 'allowable'
+                        ? 'bg-indigo-600 text-white'
+                        : 'bg-panel text-fg-secondary hover:text-fg'
+                    }`}
+                  >
+                    许用功率 / 时长反查
+                  </button>
+                </div>
+
+                {advancedTab === 'compare' && (
+                  <button
+                    type="button"
+                    onClick={handleRunCandidateComparison}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 bg-indigo-950/70 hover:bg-indigo-900/70 border border-indigo-400/60 text-indigo-200 rounded-xs text-[11px] font-medium cursor-pointer"
+                  >
+                    <Play className="w-3 h-3" />
+                    <span>一键同板对比全部 P(T) 候选</span>
+                  </button>
+                )}
+              </div>
+
+              {advancedTab === 'compare' && (
+                <div className="space-y-2">
+                  <p className="text-[10.5px] font-mono text-fg-muted">
+                    固定当前 PCB 热网络（{activeModel.name}）、4阶封装 RC（{configuredPkgCount}/{sourceIds.length}）、Tamb={tAmbC}°C 与任务剖面，对所有候选 P(T) 模型逐一执行电热闭环仿真并按最热点温度排名。
+                  </p>
+                  {compareResult && compareResult.rows.length > 0 ? (
+                    <div className="overflow-x-auto border border-line rounded-xs">
+                      <table className="w-full text-left font-mono text-[10.5px] tabular-nums">
+                        <thead className="bg-panel border-b border-line text-fg-muted text-[10px]">
+                          <tr>
+                            <th className="px-2 py-1">#</th>
+                            <th className="px-2 py-1">候选器件 / 模型</th>
+                            <th className="px-2 py-1">最热点</th>
+                            <th className="px-2 py-1 text-right">最高 Tj</th>
+                            <th className="px-2 py-1 text-right">最高 Tpad</th>
+                            <th className="px-2 py-1 text-right">温度余量</th>
+                            <th className="px-2 py-1 text-right">整板功耗(初→峰)</th>
+                            <th className="px-2 py-1 text-right">总能量</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-line/60">
+                          {compareResult.rows.map((row) => (
+                            <tr
+                              key={row.candidateId}
+                              className={row.rank === 1 && row.valid ? 'bg-emerald-950/20' : ''}
+                            >
+                              <td className="px-2 py-1 font-semibold text-fg-secondary">
+                                {row.rank === 1 && row.valid ? '★ 1' : row.rank}
+                              </td>
+                              <td className="px-2 py-1 text-fg font-semibold">
+                                {row.devicePartNumber || row.label}
+                                {row.thermalRunawayDetected && (
+                                  <span className="ml-1.5 text-[9.5px] text-rose-400">[热失控]</span>
+                                )}
+                              </td>
+                              <td className="px-2 py-1 text-fg-secondary">{row.hotspotSourceId ?? '--'}</td>
+                              <td className="px-2 py-1 text-right text-rose-300">
+                                {row.tJPeakC !== null ? `${row.tJPeakC.toFixed(1)} °C` : 'N/A'}
+                              </td>
+                              <td className="px-2 py-1 text-right text-cyan-300">
+                                {Number.isFinite(row.tPadPeakC) ? `${row.tPadPeakC.toFixed(1)} °C` : '--'}
+                              </td>
+                              <td
+                                className={`px-2 py-1 text-right font-semibold ${
+                                  row.minMarginC === null
+                                    ? 'text-fg-muted'
+                                    : row.minMarginC < 0
+                                      ? 'text-rose-400'
+                                      : 'text-emerald-300'
+                                }`}
+                              >
+                                {row.minMarginC === null
+                                  ? '--'
+                                  : row.minMarginC >= 0
+                                    ? `+${row.minMarginC.toFixed(1)} °C`
+                                    : `${row.minMarginC.toFixed(1)} °C`}
+                              </td>
+                              <td className="px-2 py-1 text-right text-amber-200">
+                                {row.pStartTotalW.toFixed(1)} → {row.pPeakTotalW.toFixed(1)} W
+                              </td>
+                              <td className="px-2 py-1 text-right text-fg-secondary">
+                                {row.totalEnergyJ.toFixed(1)} J
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  ) : (
+                    <div className="text-[10.5px] font-mono text-fg-muted bg-panel border border-line rounded-xs p-2.5">
+                      点击右上角「一键同板对比全部 P(T) 候选」开始对比（可在 MOS 选型台勾选多管后点击「多管送热对比」一键送入）。
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {advancedTab === 'allowable' && (
+                <div className="space-y-2.5">
+                  <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                    <label className="inline-flex items-center gap-1.5 text-fg-secondary">
+                      <span>目标温度上限 T_limit</span>
+                      <input
+                        type="number"
+                        step="5"
+                        value={targetLimitC}
+                        onChange={(e) => setTargetLimitC(parseFloat(e.target.value) || 150)}
+                        className="w-16 bg-panel border border-line rounded-xs px-1.5 py-0.5 text-fg text-center"
+                      />
+                      <span>°C</span>
+                    </label>
+                    <button
+                      type="button"
+                      onClick={handleLookupAllowablePower}
+                      className="px-2.5 py-1 bg-cyan-950/70 hover:bg-cyan-900/70 border border-cyan-500/60 text-cyan-200 rounded-xs cursor-pointer"
+                    >
+                      反查许用功率倍率
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleLookupAllowableDuration}
+                      className="px-2.5 py-1 bg-amber-950/70 hover:bg-amber-900/70 border border-amber-500/60 text-amber-200 rounded-xs cursor-pointer"
+                    >
+                      反查最长许用时长 t_max
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2 font-mono text-[10.5px]">
+                    {allowablePowerRes && (
+                      <div className="bg-panel border border-line rounded-xs p-2 space-y-1">
+                        <div className="text-cyan-300 font-semibold">
+                          许用功率反查：{allowablePowerRes.valid ? `${allowablePowerRes.scaleFactor.toFixed(3)}×` : '不可用'}
+                        </div>
+                        <div className="text-fg-secondary leading-relaxed">{allowablePowerRes.note}</div>
+                      </div>
+                    )}
+                    {allowableDurRes && (
+                      <div className="bg-panel border border-line rounded-xs p-2 space-y-1">
+                        <div className="text-amber-300 font-semibold">
+                          许用脉冲时长反查：
+                          {allowableDurRes.valid
+                            ? allowableDurRes.neverReachesLimit
+                              ? '连续安全 (>600s)'
+                              : `${allowableDurRes.maxDurationSec.toFixed(3)} s`
+                            : '不可用'}
+                        </div>
+                        <div className="text-fg-secondary leading-relaxed">{allowableDurRes.note}</div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* 4-Stage Junction-to-Pad RC Modal */}
+      <PackageRcModal
+        open={pkgModalOpen}
+        sources={modalSources}
+        initialTargetId={pkgModalTarget}
+        packageModels={packageModels}
+        onApplyToAll={(model) => {
+          const next: Partial<Record<ThermalSourceId, PackageRcModel>> = {};
+          for (const id of sourceIds) next[id] = model;
+          setPackageModels(next);
+          onNotify(`已一键将 4阶 RC 结→焊盘模型应用到全部 ${sourceIds.length} 颗 MOS。`, 'info');
+        }}
+        onApplyToOne={(srcId, model) => {
+          setPackageModels((prev) => ({ ...prev, [srcId]: model }));
+          onNotify(`已将 4阶 RC 结→焊盘模型单独应用到 ${srcId}。`, 'info');
+        }}
+        onClearOne={(srcId) => {
+          setPackageModels((prev) => {
+            const copy = { ...prev };
+            delete copy[srcId];
+            return copy;
+          });
+        }}
+        onClearAll={() => setPackageModels({})}
+        onClose={() => setPkgModalOpen(false)}
+      />
+    </div>
+  );
+};
+
+export default MultiHeatSourcePanel;
