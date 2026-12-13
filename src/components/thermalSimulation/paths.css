@@ -1,0 +1,74 @@
+.rcpaths {
+  background: var(--bg-well);
+  border: 1px solid #8195ae48;
+  border-radius: 5px;
+  padding: 10px;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.65;
+}
+.rcpaths > div,
+.rcpaths details > div {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin: 5px 0;
+}
+.rcpaths button,
+.rcpaths input:not([type='checkbox']),
+.rcpaths select {
+  background: var(--bg-panel, #162334);
+  color: var(--text-primary, #cee1ef);
+  border: 1px solid #829bb859;
+  border-radius: 4px;
+  padding: 3px 7px;
+  max-width: 180px;
+}
+.rcpaths button,
+.rcpaths summary {
+  cursor: pointer;
+}
+.rcpaths button:hover {
+  border-color: #22d3ee;
+}
+.rcpaths button:disabled {
+  opacity: 0.5;
+}
+.rcpaths button.go {
+  background: #0e7490;
+  color: white;
+}
+.rcpaths input[type='number'] {
+  width: 66px;
+}
+.rcpaths article {
+  overflow: auto;
+  max-height: 310px;
+}
+.rcpaths table {
+  font: 11px monospace;
+  width: 100%;
+  white-space: nowrap;
+}
+.rcpaths td,
+.rcpaths th {
+  text-align: center;
+  padding: 4px;
+  border-bottom: 1px solid #8195ae36;
+}
+.rcpaths th {
+  position: sticky;
+  top: 0;
+  background: var(--bg-panel, #172638);
+  color: var(--text-primary, #d2ebfc);
+  z-index: 1;
+}
+.rcpaths p {
+  overflow-wrap: anywhere;
+  margin: 5px 0;
+}
+.rcpaths summary {
+  font-weight: 600;
+  padding: 4px 0;
+}

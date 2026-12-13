@@ -8,13 +8,14 @@
 
 export const THERMAL_CONTRACTS_SCHEMA_VERSION = '1.1.0' as const;
 
-export type ThermalTopologyId = 'full_bridge_4' | 'foc_6';
+export type ThermalTopologyId = 'full_bridge_4' | 'foc_6' | 'matrix';
 
 export type FullBridgeSourceId = 'Q1' | 'Q2' | 'Q3' | 'Q4';
 export type Foc6SourceId = 'AH' | 'AL' | 'BH' | 'BL' | 'CH' | 'CL';
-export type ThermalSourceId = FullBridgeSourceId | Foc6SourceId;
+export type ThermalSourceId = FullBridgeSourceId | Foc6SourceId | `Q${number}`;
 
 export const TOPOLOGY_SOURCE_IDS: Record<ThermalTopologyId, readonly ThermalSourceId[]> = {
+  matrix: [],
   full_bridge_4: ['Q1', 'Q2', 'Q3', 'Q4'],
   foc_6: ['AH', 'AL', 'BH', 'BL', 'CH', 'CL'],
 };
@@ -136,6 +137,7 @@ export interface SteadyMatrixThermalModel extends ContractEnvelope {
 
 /** Mode B: Transient step-response matrix Z_theta,ij(t) (K/W). */
 export interface StepResponseThermalModel extends ContractEnvelope {
+  paths?: import("../modules/thermalSimulation/core/pathMatrix").Paths;
   /** Set only when the last sample is independently verified to be a steady plateau. */
   plateauVerified?: boolean;
   kind: 'step_response';
@@ -294,6 +296,7 @@ export interface ThermalSourceSummary {
 }
 
 export interface ThermalResult {
+  contributions?: number[][];
   jobId: string;
   valid: boolean;
   mode: 'transient' | 'steady';
@@ -527,6 +530,7 @@ export interface AllowableDurationLookupResult {
 
 /** Portable versioned project file for saving/restoring Multi-Heat-Source setups. */
 export interface ThermalSimulationProjectFile {
+  library?: import("../modules/thermalSimulation/core/pathMatrix").PathModel[];
   schemaVersion: string;
   exportedAtIso: string;
   name: string;

@@ -1,3 +1,6 @@
+import {PathMatrix} from './PathMatrix';
+import {library,validateLibrary} from '../../integration/thermalLibrary';
+import {mapPaths,matrixModel} from '../../modules/thermalSimulation/core/pathMatrix';
 import {BoardImport} from './BoardImport';
 import {useThermalTask} from './useThermalTask';
 import thermalLicense from '../../modules/thermalSimulation/core/numerics/TherMOS-LICENSE.txt?raw';
@@ -437,8 +440,42 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
     tAmbC, cycles, enableElectroThermalFeedback, tempLimitsC]);
   React.useLayoutEffect(()=>{cancel();setAllowablePowerRes(null); setAllowableDurRes(null);},[targetLimitC,cancel]);
 
+  const activatePaths=(model:StepResponseThermalModel)=>{
+    const entering=topology!=='matrix';
+    setStepModel(model);setModelKind('step_response');setTopology('matrix');setShowMatrixEditor(true);
+    if(entering){setAllocation('mapped');setMode('transient')}
+    if(entering && topology==='foc_6'){
+      setPowerBindings({});setPackageModels({});setTempLimitsC({});
+      setStages(createDefaultStages(model.sourceIds,'pulse_cool'));
+      onNotify('独立矩阵使用 Q 编号，请重新绑定 FOC 功率与封装。','warn');
+    }else if(model.sourceIds.join()!==sourceIds.join()){
+      setStages(prev=>prev.map(s=>({...s,fixedPowerW:Object.fromEntries(model.sourceIds.map(id=>[id,s.fixedPowerW[id]??0]))})));
+    }
+  };
+  useEffect(()=>{
+    const receive=()=>{
+      const batch=library.pending;if(!batch)return;
+      library.pending=undefined;
+      try{
+        const previous=topology==='matrix'?stepModel:undefined;
+        const {paths,size}=mapPaths(batch,previous?.paths);
+        const n=Math.max(size,previous?.sourceIds.length??0);
+        activatePaths(matrixModel(paths,n,previous?.padLabels??[]));
+        onNotify(`已映射 ${batch.length} 条热路径，矩阵 ${n}×${n}。`,'info');
+      }catch(e){onNotify(String(e),'error')}
+    };
+    receive();
+    window.addEventListener('wave-rc-push',receive);
+    return ()=>window.removeEventListener('wave-rc-push',receive);
+  },[stepModel,topology,sourceIds]);
+
   const handleTopologyChange = (nextTopo: ThermalTopologyId) => {
     if (nextTopo === topology) return;
+    if(topology==='matrix'){
+      if(!confirm('切换拓扑将重置当前独立矩阵与功率阶段，请确认已导出需要保留的工程。'))return;
+      setStepModel(createReference4MosMatrixModel('step_response') as StepResponseThermalModel);
+      setModelKind('rc_network');
+    }
     setAllocation('mapped');
     setSavedOptions({});
     setTopology(nextTopo);
@@ -736,6 +773,7 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
       sourceBindings: job.sourceBindings,
       stages: job.stages,
       options: job.options,
+      library:library.read(),
       savedPowerModels: powerModels,
     });
     const blob = new Blob([jsonText], { type: 'application/json;charset=utf-8' });
@@ -761,6 +799,13 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
         return;
       }
       const proj = parsed.project;
+      if(proj.library){
+        validateLibrary(proj.library);
+        if(library.read().length && JSON.stringify(library.read())!==JSON.stringify(proj.library) &&
+          !confirm('用工程内模型库替换当前模型库？取消将中止导入。'))return;
+        library.save(proj.library);
+      }
+      const preset=proj.model.topology==='matrix'?'full_bridge_4':proj.model.topology;
       // Imported thermal jobs replace the current transfer pool, never merge
       // old candidates with an unrelated board using a similar condition.
       thermalSimHub.beginProject();
@@ -769,10 +814,11 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
       }
       setAllocation('mapped');
       // Refresh other model types too, to avoid retaining the previous topology.
-      setRcModel(createDefaultCoupledRcModel(proj.model.topology));
-      setSteadyModel(createSteadyMatrixForTopology(proj.model.topology));
+      setRcModel(createDefaultCoupledRcModel(preset));
+      setSteadyModel(createSteadyMatrixForTopology(preset));
       setStepModel(createReference4MosMatrixModel('step_response') as StepResponseThermalModel);
       setTopology(proj.model.topology);
+      setShowMatrixEditor(proj.model.topology==="matrix");
       setModelKind(proj.model.kind);
       if (proj.model.kind === 'rc_network') setRcModel(proj.model);
       else if (proj.model.kind === 'steady_matrix') setSteadyModel(proj.model);
@@ -937,9 +983,14 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
             >
               六管 FOC (AH~CL)
             </button>
+            <button className="px-2 py-1 text-accent cursor-pointer" onClick={()=>{
+              if(topology==='matrix')setShowMatrixEditor(true);
+              else activatePaths(matrixModel({},sourceIds.length,[]));
+            }}>独立 RC 矩阵</button>
           </div>
 
           <select
+            disabled={topology==='matrix'}
             value={modelKind}
             onChange={(e) =>
               handleModelKindChange(e.target.value as 'rc_network' | 'step_response' | 'steady_matrix')
@@ -948,7 +999,7 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
             className="bg-panel border border-line rounded-xs px-2 py-1 text-[11px] font-mono text-fg"
           >
             <option value="rc_network">物理耦合 RC 网络（含热阻页导入）</option>
-            <option disabled={topology!=='full_bridge_4'} value="step_response">瞬态阶跃响应矩阵 Zθ(t)</option>
+            <option disabled={topology!=='full_bridge_4'} value="step_response">{topology==='matrix'?stepModel.name:'瞬态阶跃响应矩阵 Zθ(t)'}</option>
             <option value="steady_matrix">稳态热阻矩阵 Rθ (K/W)</option>
           </select>
 
@@ -1325,7 +1376,8 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
             </div>
           )}
 
-          {modelKind === 'step_response' && (
+          {topology==='matrix' && <PathMatrix model={stepModel} apply={activatePaths} result={result}/>}
+          {modelKind === 'step_response' && topology!=='matrix' && (
             <div className="flex flex-wrap items-center justify-between gap-2 bg-panel border border-line rounded-xs p-2 font-mono text-[10.5px]">
               <span className="text-fg-secondary">
                 已加载 {stepModel.name}（{stepModel.sourceIds.length}×{stepModel.sourceIds.length} 自/互阶跃曲线，{stepModel.timeSec.length} 时间点，支持精确加热+冷却叠加）。
@@ -1446,7 +1498,7 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
                         />
                         <span className="font-mono font-semibold text-fg text-[11px]">{id}</span>
                         <span className="text-[10px] text-fg-muted truncate">
-                          {meta ? `${meta.role} · ${meta.defaultPad}` : ''}
+                          {topology==='matrix'?stepModel.padLabels[idx]:meta ? `${meta.role} · ${meta.defaultPad}` : ''}
                         </span>
                       </div>
 

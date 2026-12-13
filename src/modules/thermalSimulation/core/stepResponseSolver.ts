@@ -11,6 +11,7 @@
  *    exact heat flux into pad equals P_i(t) at PCB timescales, or the transient Cauer boundary flux).
  */
 
+import {checkPaths,keyOf,poles,resistance} from './pathMatrix';
 import type {
   RcStageSpec,
   StepResponseThermalModel,
@@ -34,6 +35,16 @@ export function validateStepResponseModel(
   if (n === 0) {
     issues.push({ severity: 'error', field: 'model.sourceIds', message: '热源列表为空。' });
     return issues;
+  }
+  if(model.paths || model.topology==='matrix'){
+    if(!model.paths||n>50)return [{severity:'error',field:'paths',message:'热矩阵定义缺失或超出范围'}];
+    if(model.topology!=='matrix'||model.sourceIds.some((s,i)=>s!=='Q'+(i+1))||
+      Object.values(model.paths).some(p=>p.kind!=='off'&&p.plane!==model.referencePlane))
+      issues.push({severity:'error',field:'paths',message:'矩阵坐标或温度参考面不一致'});
+    const check=checkPaths(model.paths,n);
+    if(check.missing.length)check.errors.push('缺少路径 '+check.missing.join('、'));
+    for(const message of check.errors)issues.push({severity:'error',field:'paths',message});
+    for(const message of check.warnings)issues.push({severity:'warning',field:'paths',message});
   }
   const seen = new Set<string>();
   for (const id of model.sourceIds) {
@@ -157,8 +168,12 @@ export function solveStepResponseJob(
   if (job.options.mode === 'steady') {
     if (!model.plateauVerified) throw new Error('Zθ 末值未确认达到稳态，请使用瞬态或独立 Rθ 矩阵。');
     const matrix = { ...model, kind: 'steady_matrix' as const,
-      matrixKPerW: model.zCurvesKPerW.map(row => row.map(c => c[c.length-1])) };
-    return { ...solveSteadyMatrixJob({ ...job, model: matrix }, matrix), modelKind: model.kind };
+      matrixKPerW: model.zCurvesKPerW.map((row,i) => row.map((c,j) =>
+        model.paths ? resistance(model.paths[keyOf(i+1,j+1)]) : c[c.length-1])) };
+    const solved=solveSteadyMatrixJob({ ...job, model: matrix }, matrix);
+    if(solved.valid&&model.paths)solved.contributions=matrix.matrixKPerW.map(row=>
+      row.map((r,j)=>r*solved.powerSeriesW[model.sourceIds[j]][0]));
+    return { ...solved, modelKind: model.kind };
   }
 
   // Expand stages across requested cycles
@@ -287,6 +302,10 @@ export function solveStepResponseJob(
   const feedbackTolC = Math.max(1e-5, job.options.feedbackTolC ?? 1e-3);
   const runawayCutoffC = job.options.runawayCutoffC ?? 350;
 
+  // Independent Foster states per ordered transfer. Freeze old state during
+  // feedback iterations and commit only once, using the accepted power.
+  const rc=model.paths && model.sourceIds.map((_,i)=>model.sourceIds.map((_,j)=>
+    poles(model.paths![keyOf(i+1,j+1)]).map(x=>({...x,state:0,decay:0,gain:0}))));
   // Step through timeList[1..numPts-1]
   for (let k = 1; k < numPts; k++) {
     const tPrev = timeSec[k - 1];
@@ -296,7 +315,7 @@ export function solveStepResponseJob(
 
     // Base dT contribution from ALL strictly earlier events (before tPrev)
     const baseDtPad = new Float64Array(n);
-    for (let e = 0; e < events.length; e++) {
+    if(!rc) for (let e = 0; e < events.length; e++) {
       const tau = tNow - events[e].tStart;
       if (tau <= 0) continue;
       for (let i = 0; i < n; i++) {
@@ -316,6 +335,15 @@ export function solveStepResponseJob(
     const zDt = new Float64Array(n * n);
     for (let i = 0; i < n; i++) {
       for (let j = 0; j < n; j++) {
+        if(rc){
+          for(const x of rc[i][j]){
+            x.decay=x.tau?Math.exp(-dt/x.tau):0;
+            x.gain=x.tau?-x.r*Math.expm1(-dt/x.tau):x.r;
+            baseDtPad[i]+=x.state*x.decay;
+            zDt[i*n+j]+=x.gain;
+          }
+          continue;
+        }
         const zEv = evalZCurve(model.timeSec, model.zCurvesKPerW[i][j], dt);
         if (zEv.exceeded) exceededTimeGrid = true;
         zDt[i * n + j] = zEv.val;
@@ -339,14 +367,17 @@ export function solveStepResponseJob(
     const tJTrial = new Float64Array(n);
     let nextPkgStates: Array<Float64Array | null> = pkgStates;
 
+    // Commit exactly the power used in the final temperature trial.
+    const trialPower = rc ? new Float64Array(n) : null;
     for (let iter = 1; iter <= maxFeedbackIter; iter++) {
+      trialPower?.set(pCurr);
       if (iter > maxIterUsed) maxIterUsed = iter;
       const trialPkgStates: Array<Float64Array | null> = new Array(n).fill(null);
 
       for (let i = 0; i < n; i++) {
         let inc = 0;
         for (let j = 0; j < n; j++) {
-          inc += (pCurr[j] - prevAppliedP[j]) * zDt[i * n + j];
+          inc += (rc ? pCurr[j] : pCurr[j] - prevAppliedP[j]) * zDt[i * n + j];
         }
         dTPadTrial[i] = baseDtPad[i] + inc;
         tPadTrial[i] = tAmbC + dTPadTrial[i];
@@ -382,7 +413,7 @@ export function solveStepResponseJob(
       // Estimate T change
       for (let i = 0; i < n; i++) {
         let inc = 0;
-        for (let j = 0; j < n; j++) inc += (pCurr[j] - prevAppliedP[j]) * zDt[i * n + j];
+        for (let j = 0; j < n; j++) inc += (rc ? pCurr[j] : pCurr[j] - prevAppliedP[j]) * zDt[i * n + j];
         const nextPad = tAmbC + baseDtPad[i] + inc;
         maxDeltaT = Math.max(maxDeltaT, Math.abs(nextPad - tPadTrial[i]));
       }
@@ -395,6 +426,7 @@ export function solveStepResponseJob(
       }
     }
 
+    if(trialPower)pCurr.set(trialPower);
     // Commit converged step increment (only emit event when power actually changes!)
     let anyChange = false;
     const dP = new Float64Array(n);
@@ -404,7 +436,10 @@ export function solveStepResponseJob(
       if (Math.abs(diff) > 1e-12) anyChange = true;
       prevAppliedP[i] = pCurr[i];
     }
-    if (anyChange) {
+    if(rc)for(const row of rc)row.forEach((cell,j)=>{
+      for(const x of cell)x.state=x.state*x.decay+x.gain*pCurr[j];
+    });
+    if (!rc && anyChange) {
       events.push({ tStart: tPrev, dP });
     }
     for (let i = 0; i < n; i++) {
@@ -432,7 +467,7 @@ export function solveStepResponseJob(
     warnings.push('部分时间步电热迭代未完全达到收敛容差，请检查功耗温漂斜率或缩小时间步长。');
   }
 
-  return buildTransientSummariesAndResult({
+  const result=buildTransientSummariesAndResult({
     job,
     modelKind: 'step_response',
     topology: model.topology,
@@ -452,4 +487,6 @@ export function solveStepResponseJob(
     warnings,
     errors: runaway ? [`瞬态阶跃求解超过热失控上限 (${runawayCutoffC}°C)。`] : [],
   });
+  if(rc)result.contributions=rc.map(row=>row.map(cell=>cell.reduce((t,x)=>t+x.state,0)));
+  return result;
 }

@@ -1,3 +1,5 @@
+import {library as rcLibrary} from '../integration/thermalLibrary';
+import type {PathModel} from './thermalSimulation/core/pathMatrix';
 import {mountLibraryControls} from '../integration/thermalLibraryControls';
 import {
   createMosfetSwitchingTemplate, createSoaCurveImportTemplate,
@@ -2597,8 +2599,19 @@ export class ThermalWorkbenchController {
       this.loadThermalAndSwitchingDemoTab();
     });
 
+    const mount=document.getElementById('rcLibraryMount');
+    if(mount)void import('../components/thermalSimulation/PathLibrary').then(({mountLibrary})=>{
+      mountLibrary(mount,{
+        channels:()=>{
+          const tab=this.app.getActiveTab();
+          return tab?getStepFilteredChannels(tab).filter(c=>isChannelUnitCompatible(c,'temperature')).map(c=>({id:c.id,name:c.name})):[];
+        },
+        fit:id=>this.runDeconvolution(id),
+        open:()=>this.switchTab('multisource'),
+      });
+    });
     document.getElementById('thermRunDeconvBtn')?.addEventListener('click', () => {
-      this.runDeconvolution();
+      void this.runDeconvolution(undefined,true);
     });
 
     document.getElementById('thermOrderSelect')?.addEventListener('change', () => {
@@ -3793,9 +3806,10 @@ export class ThermalWorkbenchController {
     if (residBtn) residBtn.className = this.subPlotMode === 'residual' ? activeCls : idleCls;
   }
 
-  private async runDeconvolution(): Promise<void> {
+  private async runDeconvolution(batchId?:string,manual=false): Promise<PathModel|undefined> {
     const tab = this.app.getActiveTab();
-    const chId = this.getTab1TempId();
+    if(!batchId)rcLibrary.current=undefined;
+    const chId = batchId ?? this.getTab1TempId();
     const ch = tab?.channels[chId];
     if (!tab || !ch) {
       this.app.showToast('请先选择温度 / PCB / TSEP 通道。', 'warn');
@@ -3857,6 +3871,17 @@ export class ThermalWorkbenchController {
         res.warnings.unshift(tempVal.warning);
       }
 
+      if(this.app.getActiveTab()!==tab)return;
+      const path:PathModel={
+        name:'',kind:'Foster',plane:thermalPathMode==='pad_ambient'?'pad':'junction',
+        stages:res.reducedFoster.map(({r,c})=>({r,c})),score:res.rSquared,
+        origin:`${tab.fileName} · ${ch.name} · ${powerW}W · ${rng.tStart??ch.t[0]}–${rng.tEnd??ch.t[ch.t.length-1]}s · ${res.tAmbC}°C`
+      };
+      if(batchId)return res.physicsAudit.status==='failed'?undefined:path;
+      if(res.physicsAudit.status!=='failed'){
+        rcLibrary.current=path;
+        if(manual)rcLibrary.auto?.(path);
+      }
       this.lastDeconv = res;
       const rthTag = res.thermalPathMode === 'pad_ambient' ? 'Rth,pad-a' : 'Rth';
       const audit = res.physicsAudit;

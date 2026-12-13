@@ -530,6 +530,7 @@ export function serializeThermalProject(project: Omit<ThermalSimulationProjectFi
     sourceBindings: project.sourceBindings,
     stages: project.stages,
     options: project.options,
+    library: project.library,
     savedPowerModels: project.savedPowerModels,
   };
   return JSON.stringify(payload, null, 2);
