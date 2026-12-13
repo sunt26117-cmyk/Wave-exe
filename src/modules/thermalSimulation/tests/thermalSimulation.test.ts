@@ -34,7 +34,7 @@ import {
   type SteadyMatrixThermalModel,
   type StepResponseThermalModel,
   type ThermalJob,
-} from '../index';
+} from '../../../integration';
 import { DEFAULT_CONFIG, DEFAULT_DEVICES } from '../../mosSelector/presets';
 
 test('Test 1: 4x4 steady R_theta matrix exact temperatures, unit columns, shuffled order invariance & transient rejection', () => {
@@ -90,7 +90,7 @@ test('Test 1: 4x4 steady R_theta matrix exact temperatures, unit columns, shuffl
     const id = model.sourceIds[j];
     const unitRes = solveThermalJob({
       ...job,
-      stages: [{ id: `u_${j}`, label: '1W', durationSec: 0, fixedPowerW: { [id]: 1 } }],
+      stages: [{ id: `u_${j}`, label: '1W', durationSec: 0, fixedPowerW: { Q1:0, Q2:0, Q3:0, Q4:0, [id]: 1 } }],
     });
     for (let i = 0; i < 4; i++) {
       assert.ok(Math.abs(unitRes.summaries[i].dTPadPeakK - model.matrixKPerW[i][j]) < 1e-9);
@@ -212,7 +212,7 @@ test('Test 3: Physical RC single-node analytic check (31.321 degC), step-halving
         Q4: { sourceId: 'Q4', mode: 'fixed' },
       },
       stages: [{ id: 's1', label: '5W', durationSec: 10, fixedPowerW: { Q1: 5, Q2: 0, Q3: 0, Q4: 0 } }],
-      options: { mode: 'transient', tAmbC: 25, cycles: 1, dtMaxSec: dt, enableElectroThermalFeedback: false },
+      options: { mode: 'transient', tAmbC: 25, cycles: 1, dtMaxSec: dt, rcMethod: 'backward_euler', enableElectroThermalFeedback: false },
     });
 
   const coarse = runWithDt(0.5);
@@ -234,7 +234,7 @@ test('Test 3: Physical RC single-node analytic check (31.321 degC), step-halving
     jobId: 't3_zero_c',
     model: zeroCModel,
     sourceBindings: { Q1: { sourceId: 'Q1', mode: 'fixed' } },
-    stages: [{ id: 's1', label: '5W', durationSec: 1, fixedPowerW: { Q1: 5 } }],
+    stages: [{ id: 's1', label: '5W', durationSec: 1, fixedPowerW: { Q1: 5, Q2: 0, Q3: 0, Q4: 0 } }],
     options: { mode: 'transient', tAmbC: 25, cycles: 1, dtMaxSec: 0.1, enableElectroThermalFeedback: false },
   });
   assert.equal(zeroCRes.valid, true);

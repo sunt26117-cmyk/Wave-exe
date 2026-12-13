@@ -10,7 +10,8 @@
  * - Single power injection: when a MOSFET has a Junction-to-Pad 4-stage Cauer model,
  *   P_i is injected ONLY at junction node J_i, flows through stages 1..4 into pad node PAD_i,
  *   and then couples laterally to neighbor pads via R_couple and to ambient via pad-to-ambient ladder.
- * - Backward Euler implicit integration: (C/dt + G) * theta_{n+1} = (C/dt) * theta_n + B * P_{n+1}
+ * - TherMOS constant-power modal steps on positive-capacity networks.
+ * - Fallback backward Euler implicit integration: (C/dt + G) * theta_{n+1} = (C/dt) * theta_n + B * P_{n+1}
  *   handles zero-capacitance (algebraic) nodes seamlessly and is A-stable across microsecond..minute taus.
  * - Exact switch-time alignment on every stage boundary (no blurred stage transitions).
  * - In-step electro-thermal fixed-point convergence starting from committed theta_n each iteration
@@ -28,61 +29,10 @@ import type {
 } from '../../../contracts/thermalContracts';
 import { evaluatePowerAtTemp } from './powerTempModel';
 import { normalizePackageRcToCauer } from './packageRc';
-import { buildTransientSummariesAndResult } from './stepResponseSolver';
+import { buildTransientSummariesAndResult } from './transientResults';
 
-/**
- * Dense Gaussian elimination with partial pivoting for small/medium coupled RC systems (N <= 120).
- * Solves A * x = b in-place on cloned copies; throws on singular matrix.
- */
-export function solveDenseLinearSystem(AIn: Float64Array, bIn: Float64Array, n: number): Float64Array {
-  const A = new Float64Array(AIn);
-  const b = new Float64Array(bIn);
-
-  for (let col = 0; col < n; col++) {
-    let pivotRow = col;
-    let maxVal = Math.abs(A[col * n + col]);
-    for (let row = col + 1; row < n; row++) {
-      const v = Math.abs(A[row * n + col]);
-      if (v > maxVal) {
-        maxVal = v;
-        pivotRow = row;
-      }
-    }
-    if (!Number.isFinite(maxVal) || maxVal < 1e-18) {
-      throw new Error('热导矩阵奇异或不可逆（可能存在孤立节点或缺少到环境的散热路径）。');
-    }
-    if (pivotRow !== col) {
-      for (let j = col; j < n; j++) {
-        const tmp = A[col * n + j];
-        A[col * n + j] = A[pivotRow * n + j];
-        A[pivotRow * n + j] = tmp;
-      }
-      const tmpB = b[col];
-      b[col] = b[pivotRow];
-      b[pivotRow] = tmpB;
-    }
-
-    const pivot = A[col * n + col];
-    for (let row = col + 1; row < n; row++) {
-      const factor = A[row * n + col] / pivot;
-      if (factor === 0) continue;
-      for (let j = col + 1; j < n; j++) {
-        A[row * n + j] -= factor * A[col * n + j];
-      }
-      b[row] -= factor * b[col];
-    }
-  }
-
-  const x = new Float64Array(n);
-  for (let row = n - 1; row >= 0; row--) {
-    let sum = b[row];
-    for (let j = row + 1; j < n; j++) {
-      sum -= A[row * n + j] * x[j];
-    }
-    x[row] = sum / A[row * n + row];
-  }
-  return x;
-}
+import { solveDenseLinearSystem } from './numerics/linearSolve';
+import { thermalModes } from './numerics/thermalModes';
 
 interface AssembledRcSystem {
   nodeCount: number;
@@ -162,6 +112,9 @@ export function validateCoupledRcModel(
         message: `互热耦合支路不能自环 (${br.from} ↔ ${br.to})。`,
       });
     }
+    if (br.midpointCapacity !== undefined && (!Number.isFinite(br.midpointCapacity) || br.midpointCapacity <= 0)) {
+      issues.push({severity:'error', field:'model.couplingBranches',message:'耦合支路中点热容必须为正数。'});
+    }
     if (!Number.isFinite(br.rKPerW) || br.rKPerW <= 0) {
       issues.push({
         severity: 'error',
@@ -207,7 +160,7 @@ export function validateCoupledRcModel(
  *
  * Verifies every node has a conductive path to ambient (BFS from ambient-grounded nodes).
  */
-function assembleUnifiedRcSystem(job: ThermalJob, model: CoupledRcThermalModel): AssembledRcSystem {
+export function assembleUnifiedRcSystem(job: Pick<ThermalJob, "packageModels">, model: CoupledRcThermalModel): AssembledRcSystem {
   const nSrc = model.sourceIds.length;
   const warnings: string[] = [];
   const pkgCauer: Array<RcStageSpec[] | null> = new Array(nSrc).fill(null);
@@ -255,7 +208,7 @@ function assembleUnifiedRcSystem(job: ThermalJob, model: CoupledRcThermalModel):
     }
   }
 
-  const nodeCount = nextNode;
+  const nodeCount = nextNode + model.couplingBranches.filter(b => b.midpointCapacity !== undefined).length;
   const C = new Float64Array(nodeCount);
   const G = new Float64Array(nodeCount * nodeCount);
 
@@ -304,7 +257,13 @@ function assembleUnifiedRcSystem(job: ThermalJob, model: CoupledRcThermalModel):
     const ia = idToIdx.get(br.from);
     const ib = idToIdx.get(br.to);
     if (ia !== undefined && ib !== undefined && br.rKPerW > 0) {
-      stampRes(padNodeIdx[ia], padNodeIdx[ib], br.rKPerW);
+      // TherMOS sfNet._matrices cpl=2, symmetric T-section; see numerics/TherMOS-LICENSE.txt.
+      if (br.midpointCapacity !== undefined) {
+        const middle = nextNode++;
+        C[middle] = br.midpointCapacity;
+        stampRes(padNodeIdx[ia], middle, br.rKPerW / 2);
+        stampRes(middle, padNodeIdx[ib], br.rKPerW / 2);
+      } else stampRes(padNodeIdx[ia], padNodeIdx[ib], br.rKPerW);
     }
   }
 
@@ -548,7 +507,7 @@ export function solveCoupledRcJob(
     const fineSpan = Math.min(dur * 0.05, 0.05);
     let tLocal = 0;
     if (fineSpan > 1e-5 && sys.hasJunction.some(Boolean)) {
-      const fineSteps = 10;
+      const fineSteps = Math.max(10, Math.ceil(fineSpan / dtMax));
       for (let f = 1; f <= fineSteps; f++) {
         tLocal = (fineSpan * f) / fineSteps;
         timeList.push(seg.tStart + tLocal);
@@ -556,7 +515,7 @@ export function solveCoupledRcJob(
       }
     }
     const remDur = dur - tLocal;
-    const remSteps = Math.max(1, Math.min(1200, Math.ceil(remDur / dtMax)));
+    const remSteps = Math.max(1, Math.ceil(remDur / dtMax));
     for (let k = 1; k <= remSteps; k++) {
       const t = k === remSteps ? seg.tEnd : seg.tStart + tLocal + (remDur * k) / remSteps;
       timeList.push(t);
@@ -591,6 +550,17 @@ export function solveCoupledRcJob(
   const A = new Float64Array(sys.nodeCount * sys.nodeCount);
   const rhs = new Float64Array(sys.nodeCount);
   const pStep = new Float64Array(nSrc);
+  const modal = job.options.rcMethod === 'backward_euler' ? null :
+    thermalModes(sys.G, sys.C, sys.injectNodeIdx);
+  if (!modal && job.options.rcMethod !== 'backward_euler') {
+    warnings.push('含零热容节点或不适合模态分解，已使用隐式欧拉法。');
+  }
+  const advance = (dt: number) => {
+    if (modal) return modal(theta, pStep, dt);
+    for (let u=0; u<sys.nodeCount; u++) rhs[u] = (sys.C[u] / dt) * theta[u];
+    for (let i=0; i<nSrc; i++) rhs[sys.injectNodeIdx[i]] += pStep[i];
+    return solveDenseLinearSystem(A, rhs, sys.nodeCount);
+  };
 
   let runaway = false;
   let allConverged = true;
@@ -601,8 +571,8 @@ export function solveCoupledRcJob(
     const st = expanded[stageIdxAtStep[k]].stage;
 
     // Build A = C/dt + G once per time step
-    A.set(sys.G);
-    for (let u = 0; u < sys.nodeCount; u++) {
+    if (!modal) A.set(sys.G);
+    if (!modal) for (let u = 0; u < sys.nodeCount; u++) {
       A[u * sys.nodeCount + u] += sys.C[u] / dt;
     }
 
@@ -614,22 +584,14 @@ export function solveCoupledRcJob(
         binding?.powerModel?.tempDomain === 'pad' || !sys.hasJunction[i]
           ? tAmbC + theta[sys.padNodeIdx[i]]
           : tAmbC + theta[sys.injectNodeIdx[i]];
-      pStep[i] = evalStagePower(i, st, fbTemp);
+      pStep[i] = evalStagePower(i, st, useFeedback ? fbTemp : tAmbC);
     }
 
     let thetaTrial: Float64Array = theta;
     for (let iter = 1; iter <= maxFeedbackIter; iter++) {
       if (iter > maxIterUsed) maxIterUsed = iter;
 
-      // Always start trial solve from committed state `theta` (never advance twice!)
-      for (let u = 0; u < sys.nodeCount; u++) {
-        rhs[u] = (sys.C[u] / dt) * theta[u];
-      }
-      for (let i = 0; i < nSrc; i++) {
-        rhs[sys.injectNodeIdx[i]] += pStep[i];
-      }
-
-      const solved = solveDenseLinearSystem(A, rhs, sys.nodeCount);
+      const solved = advance(dt);
 
       let maxDeltaT = 0;
       for (let i = 0; i < nSrc; i++) {
@@ -666,9 +628,7 @@ export function solveCoupledRcJob(
       if (maxDeltaP <= 1e-4 && (iter === 1 || maxDeltaT <= feedbackTolC)) {
         // One final solve with the converged pStep so state & power match tightly
         if (maxDeltaP > 1e-9) {
-          for (let u = 0; u < sys.nodeCount; u++) rhs[u] = (sys.C[u] / dt) * theta[u];
-          for (let i = 0; i < nSrc; i++) rhs[sys.injectNodeIdx[i]] += pStep[i];
-          thetaTrial = solveDenseLinearSystem(A, rhs, sys.nodeCount);
+          thetaTrial = advance(dt);
         }
         break;
       }

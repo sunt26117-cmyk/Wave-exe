@@ -77,6 +77,9 @@ export interface PowerTempModel extends ContractEnvelope {
   singlePointAlphaPerC?: number;
   /** Optional operating condition summary for auditability. */
   conditionLabel?: string;
+  /** Machine-readable comparison key. Never render the complete WCCA input as a label. */
+  conditionKey?: string;
+  packageName?: string;
   devicePartNumber?: string;
 }
 
@@ -133,6 +136,8 @@ export interface SteadyMatrixThermalModel extends ContractEnvelope {
 
 /** Mode B: Transient step-response matrix Z_theta,ij(t) (K/W). */
 export interface StepResponseThermalModel extends ContractEnvelope {
+  /** Set only when the last sample is independently verified to be a steady plateau. */
+  plateauVerified?: boolean;
   kind: 'step_response';
   name: string;
   topology: ThermalTopologyId;
@@ -156,6 +161,8 @@ export interface StepResponseThermalModel extends ContractEnvelope {
 export interface CoupledPadRcBranch {
   from: ThermalSourceId;
   to: ThermalSourceId;
+  /** Optional T network: half the resistance on either side of a thermal mass. */
+  midpointCapacity?: number;
   rKPerW: number;
 }
 
@@ -223,6 +230,8 @@ export interface ThermalSolverOptions {
   cycles: number;
   /** Maximum internal integration time step [s] for RC / feedback stepping (auto-chosen if omitted). */
   dtMaxSec?: number;
+  /** Auto uses TherMOS modes for positive C and backward Euler for algebraic nodes. */
+  rcMethod?: 'auto' | 'backward_euler';
   /** Enable iterative electro-thermal feedback for sources bound to a PowerTempModel. */
   enableElectroThermalFeedback: boolean;
   /** Max fixed-point iterations per time step for electro-thermal convergence (default 24). */
@@ -364,6 +373,7 @@ export interface DynoOperatingPointSnapshot extends ContractEnvelope {
   electricalAngleDeg?: number;
   modulationMode: 'SVPWM' | 'DPWM1';
   modDepthM: number;
+  normalizedDepth?: number;
   phiCmdDeg: number;
   fswKhz: number;
   tDeadNs: number;
@@ -378,6 +388,10 @@ export interface DynoOperatingPointSnapshot extends ContractEnvelope {
 export interface MeasuredLossSnapshot extends ContractEnvelope {
   label: string;
   sourceKind: 'loss_breakdown' | 'power_wave_direct' | 'scope_window';
+  origin?: 'measured'|'simulation'|'synthetic';
+  board?: string;
+  side?: 'HIGH_SIDE'|'LOW_SIDE'|'SINGLE';
+  corner?: 'Min'|'Typ'|'Max'|'样机';
   tempC?: number;
   pTotalW: number;
   pCondW?: number;
@@ -386,7 +400,9 @@ export interface MeasuredLossSnapshot extends ContractEnvelope {
   pFreewheelW?: number;
   pSwTotalW?: number;
   vdsPeakV?: number;
-  /** True if measured Eon/P_on waveform integral already includes reverse recovery Qrr/Eoss. */
+  devicePartNumber?: string;
+  /** Keep separate: measurement windows may include only one contribution. */
+  eonIncludesEoss?: boolean;
   eonIncludesQrr?: boolean;
   windowDurationSec?: number;
   energyJ?: number;
@@ -498,7 +514,9 @@ export interface AllowableDurationLookupResult {
   valid: boolean;
   targetLimitC: number;
   metric: 'junction' | 'pad';
+  /** Kept for compatibility. A finite search never proves infinite safe operation. */
   neverReachesLimit: boolean;
+  windowLimited?: boolean;
   maxDurationSec: number;
   hotspotSourceId: ThermalSourceId | null;
   achievedPeakTempC: number;

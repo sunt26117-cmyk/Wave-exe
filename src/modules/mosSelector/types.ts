@@ -102,6 +102,7 @@ export interface MosfetDevice {
 }
 
 export interface OperatingConfig {
+  dynoModulation?: import('../../shared/modulation').ModulationPoint;
   topology: TopologyType;
   bridgeSide: BridgeSide;
   /** PWM 开关频率 (kHz) — 唯一保持单值输入的连续工况参数 */

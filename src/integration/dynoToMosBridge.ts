@@ -1,3 +1,4 @@
+import {localDutyPct} from '../shared/modulation';
 /**
  * Pure Cross-Workspace Bridge: FOC DynoLab -> MOS Selector
  *
@@ -15,8 +16,8 @@
 import {
   THERMAL_CONTRACTS_SCHEMA_VERSION,
   type DynoOperatingPointSnapshot,
-} from '../../../contracts/thermalContracts';
-import type { BoundedParam, OperatingConfig } from '../../mosSelector/types';
+} from '../contracts/thermalContracts';
+import type { BoundedParam, OperatingConfig } from '../modules/mosSelector/types';
 
 export interface DynoOperatingPointInput {
   label?: string;
@@ -29,6 +30,7 @@ export interface DynoOperatingPointInput {
   electricalAngleDeg?: number;
   modulationMode?: 'SVPWM' | 'DPWM1';
   modDepthM: number;
+  normalizedDepth?: number;
   phiCmdDeg: number;
   fswKhz: number;
   tDeadNs: number;
@@ -145,7 +147,7 @@ export function buildOperatingPointSnapshotFromDyno(
     fswKhz.toFixed(2),
     tDeadNs.toFixed(1),
     tAmbC.toFixed(1),
-    modulationMode,
+    modulationMode, modDepthM, input.normalizedDepth, phiCmdDeg, input.electricalAngleDeg ?? 'worst',
   ].join('|');
 
   const label =
@@ -173,6 +175,7 @@ export function buildOperatingPointSnapshotFromDyno(
     electricalAngleDeg: input.electricalAngleDeg,
     modulationMode,
     modDepthM: roundTo(modDepthM, 4),
+    normalizedDepth: input.normalizedDepth,
     phiCmdDeg: roundTo(phiCmdDeg, 2),
     fswKhz: roundTo(fswKhz, 3),
     tDeadNs: roundTo(tDeadNs, 2),
@@ -206,11 +209,14 @@ export function previewDynoOperatingPointForMosConfig(
   const nextTdead = computeBoundedFromTyp(currentCfg.tdeadNs, snapshot.tDeadNs, 0);
   const nextFswKhz = roundTo(Math.max(0.5, snapshot.fswKhz), 3);
 
-  // Duty: SVPWM rotating uses 50% average per half-bridge; stall uses 50% + m/2 estimate clamped to [5, 95]
-  const targetDutyPct = snapshot.isStall
-    ? Math.min(95, Math.max(5, 50 + 50 * Math.min(1, Math.abs(snapshot.modDepthM))))
-    : 50;
-  const nextDuty = computeBoundedFromTyp(currentCfg.dutyPct, targetDutyPct, 1);
+  const modulation = snapshot.normalizedDepth !== undefined && Number.isFinite(snapshot.normalizedDepth)
+    ? {normalizedDepth:snapshot.normalizedDepth, phaseOffsetDeg:snapshot.phiCmdDeg, mode:snapshot.modulationMode}
+    : undefined;
+  const targetDutyPct = !snapshot.isStall ? 50 : modulation
+    ? localDutyPct(modulation, snapshot.iqPeakA<0 ? 270 : 90)
+    : Math.min(95, Math.max(5, 50+50*Math.abs(snapshot.modDepthM)));
+  const nextDuty = computeBoundedFromTyp(currentCfg.dutyPct,targetDutyPct,0);
+  nextDuty.max=Math.min(100,nextDuty.max);
 
   if (snapshot.modulationMode === 'DPWM1') {
     warnings.push(
@@ -219,18 +225,21 @@ export function previewDynoOperatingPointForMosConfig(
   }
   if (snapshot.isStall) {
     warnings.push(
-      '堵转工况已切换建议拓扑为 HALF_BRIDGE_SYNC（单相最劣支路直流量评估），以便准确反映单相持续大电流发热。',
+      '堵转工况已切换建议拓扑为 HALF_BRIDGE_SYNC（单相最劣支路直流量评估），使用测功台电流，不继承 RL。高边占空比为近似，需按实际桥臂核对。',
     );
   }
 
   const nextCfg: OperatingConfig = {
     ...currentCfg,
     topology: nextTopology,
+    ...(snapshot.isStall ? { singleSwitchLoadType: 'INDUCTIVE' as const,
+      bridgeSide: snapshot.iqPeakA<0 ? 'LOW_SIDE' as const : 'HIGH_SIDE' as const } : {}),
     fswKhz: nextFswKhz,
     vbus: nextVbus,
     iload: nextIload,
     tdeadNs: nextTdead,
     dutyPct: nextDuty,
+    dynoModulation: snapshot.isStall ? undefined : modulation,
   };
 
   const diffRows: MosConfigPreviewDiffRow[] = [

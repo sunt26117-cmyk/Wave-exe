@@ -1,3 +1,4 @@
+import {localDutyPct} from '../../shared/modulation';
 import { useState } from 'react';
 import { Activity, Send } from 'lucide-react';
 import type { EvalChannel, MosfetDevice, OperatingConfig } from '../../modules/mosSelector/types';
@@ -49,6 +50,8 @@ export function WavePushPanel({
       if (dirty) onCompute();
       const packet = buildWavePacket(device, cfg, {
         ...options,
+        six:three && options.six,
+        rateHz:three && options.six?undefined:options.rateHz,
         cycles: dc ? 1 : options.cycles,
         recovery: canRecover && options.recovery,
       });
@@ -59,7 +62,7 @@ export function WavePushPanel({
       const side =
         packet.side === 'LOW_SIDE' ? '低边' : dc || (!three && !packet.side) ? '本管' : '高边';
       const watts = packet.side === 'LOW_SIDE' && lowW !== null ? lowW : highW;
-      const detail = `${selected.channel.toUpperCase()} · ${side}端口 ${watts.toFixed(4)} W · ${
+      const detail = packet.options.six ? '三相交叠积分 '+overlapW.toFixed(4)+' W · 每位置单管' : `${selected.channel.toUpperCase()} · ${side}端口 ${watts.toFixed(4)} W · ${
         lowW === null ? '本管' : '高边'
       }交叠积分 ${overlapW.toFixed(4)} W · 同工况参考 ${selected.referenceOverlapW.toFixed(4)} W`;
 
@@ -135,6 +138,7 @@ export function WavePushPanel({
         <label className="inline-flex items-center gap-1">
           <span>采样</span>
           <select
+            disabled={three && options.six}
             aria-label="波形采样"
             className={selectCls}
             value={options.rateHz ?? 0}
@@ -190,7 +194,7 @@ export function WavePushPanel({
             <input
               type="range"
               min="0"
-              max="180"
+              max={options.six?360:180}
               step="1"
               className="w-24 accent-[var(--accent)]"
               value={options.angleDeg}
@@ -200,7 +204,22 @@ export function WavePushPanel({
           </label>
         )}
 
-        {three && <span className="text-fg-muted">局部半桥 D = 50%，仅比较所选角度</span>}
+        <label>对齐当前示波器活动通道
+          <select className={selectCls} value={options.align??''} onChange={e=>update({align:(e.target.value||undefined) as PushOptions['align']})}>
+            <option value="">关闭</option><option>Vgs</option><option>Vds</option>
+          </select>
+        </label>
+        {options.align && <label><input type="checkbox" checked={!!options.falling} onChange={e=>update({falling:e.target.checked})}/> 下降沿（默认上升沿）· 新标签叠加</label>}
+        {three && <label><input type="checkbox" checked={!!options.six} onChange={e=>update({six:e.target.checked,angleDeg:e.target.checked?options.angleDeg:Math.min(options.angleDeg,180),rateHz:undefined})}/> 六管同步 · 自适应</label>}
+        {three && options.six && <>
+          <label>调制度 <input className={selectCls+' w-16'} type="number" min="0" max="1" step=".01" value={options.depth??cfg.dynoModulation?.normalizedDepth??.8} onChange={e=>update({depth:+e.target.value})}/></label>
+          <label>电压超前电流 ° <input className={selectCls+' w-16'} type="number" value={options.phase??cfg.dynoModulation?.phaseOffsetDeg??0} onChange={e=>update({phase:+e.target.value})}/></label>
+          <label>电频率 Hz <input className={selectCls+' w-16'} type="number" min="0" value={options.electricalHz??0} onChange={e=>update({electricalHz:+e.target.value})}/></label>
+          <span>0 Hz 冻结角度，180° 相差模拟回馈。默认映射 A 相。</span>
+        </>}
+        {three && !options.six && <span className="text-fg-muted">{cfg.dynoModulation
+          ? `测功台 ${cfg.dynoModulation.mode} · 相电流正半周 D = ${localDutyPct(cfg.dynoModulation, options.angleDeg).toFixed(2)}%`
+          : '局部半桥示意 D = 50%，仅比较所选角度'}</span>}
         {dirty && <span className="text-accent font-medium">推送时自动应用最新工况</span>}
       </div>
 

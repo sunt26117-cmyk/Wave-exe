@@ -136,6 +136,9 @@ export function createPowerTempModel(params: {
   points: PowerTempPoint[];
   singlePointAlphaPerC?: number;
   conditionLabel?: string;
+  /** Machine-readable comparison key. Never render the complete WCCA input as a label. */
+  conditionKey?: string;
+  packageName?: string;
   devicePartNumber?: string;
   notes?: string;
   parentIds?: string[];
@@ -156,6 +159,8 @@ export function createPowerTempModel(params: {
     points,
     singlePointAlphaPerC: params.singlePointAlphaPerC,
     conditionLabel: params.conditionLabel,
+    conditionKey: params.conditionKey,
+    packageName: params.packageName,
     devicePartNumber: params.devicePartNumber,
   };
 }

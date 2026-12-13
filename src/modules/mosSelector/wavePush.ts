@@ -1,3 +1,4 @@
+import {captureSix} from './sixSwitch';
 import type { BridgeSide, ChannelResult, EvalChannel, MosfetDevice, OperatingConfig, TopologyType } from './types';
 import { captureMos, type WaveOptions } from './mosWaveform';
 import type { Capture } from './waveform/engine';
@@ -5,6 +6,12 @@ import type { Capture } from './waveform/engine';
 export interface PushOptions extends WaveOptions {
   /** Whether to push all three Min / Typ / Max corners together for overlay comparison */
   overlay: boolean;
+  six?: boolean;
+  depth?: number;
+  phase?: number;
+  electricalHz?: number;
+  align?: 'Vgs'|'Vds';
+  falling?: boolean;
 }
 
 export interface WavePacketRun {
@@ -36,6 +43,10 @@ export function buildWavePacket(
 ): WavePacket {
   const channels: EvalChannel[] = options.overlay ? ['min', 'typ', 'max'] : [options.channel];
   const runs: WavePacketRun[] = channels.map((ch) => {
+    if (options.six && cfg.topology==='THREE_PHASE_SVPWM') return captureSix(device,cfg,{
+      ...options,channel:ch,depth:options.depth??cfg.dynoModulation?.normalizedDepth??.8,
+      phase:options.phase??cfg.dynoModulation?.phaseOffsetDeg??0,electricalHz:options.electricalHz??0,
+    });
     const res = captureMos(device, cfg, { ...options, channel: ch });
     return {
       channel: ch,

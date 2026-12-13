@@ -591,7 +591,8 @@ export function forwardVerifyPoint(
   iqA: number,
   nRpm: number,
   vMeasV: number,
-  params: MotorParams
+  params: MotorParams,
+  inverterLossW?: number
 ): ForwardVerifyResult {
   validateMotorParams(params);
   validateSolverPointInputs(vMeasV, nRpm, 'FOC 正向校验');
@@ -607,7 +608,10 @@ export function forwardVerifyPoint(
   const pElecW = 1.5 * (eqV * iqA + rsOhm * iqA * iqA);
   const etaInv = params.etaInv;
 
-  const pDcBus = pElecW >= 0 ? pElecW / etaInv : pElecW * etaInv;
+  if (inverterLossW !== undefined && (!Number.isFinite(inverterLossW) || inverterLossW < 0))
+    throw Error('逆变器耗散须为非负有限值。');
+  const pDcBus = inverterLossW !== undefined ? pElecW + inverterLossW
+    : pElecW >= 0 ? pElecW / etaInv : pElecW * etaInv;
   const rLine = Math.max(0, params.rLineOhm);
 
   let iBusEstA = Number.NaN;

@@ -443,7 +443,7 @@ export const DEFAULT_PACKAGE_RC_PRESETS: PackageRcModel[] = [
   }),
   createPackageRcModel({
     id: 'preset_tdson8_4rc',
-    name: 'TDSON-8 / LFPAK56 典型 4阶 (Rth,jc≈0.95 K/W)',
+    name: 'TDSON-8 典型 4阶 (Rth,jc≈0.95 K/W)',
     form: 'cauer',
     packageName: 'TDSON-8',
     stages: [

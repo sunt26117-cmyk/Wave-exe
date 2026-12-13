@@ -306,6 +306,7 @@ function ensureMosSelectorMounted(): Promise<void> {
         const reactRoot = ReactDomClient.createRoot(mosRootEl);
         reactRoot.render(
           React.createElement(MosSelectorApp, {
+            getActiveScopeTab: () => app.getActiveTab(),
             onSendTabToScope: (tab) => {
               app.addTab(tab);
               switchWorkspace('scope');

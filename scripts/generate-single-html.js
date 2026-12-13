@@ -114,11 +114,7 @@ if (allJsFiles.length === 1 && resolvedEntries.length === 1) {
   bundledJs = result.outputFiles[0].text;
   bundledChunkCount = includedAssets.size;
 
-  // Neutralize Vite's runtime CSS preload link injection for already-inlined assets/*.css
-  bundledJs = bundledJs.replace(
-    /document\.head\.appendChild\(([a-zA-Z_$][\w$]*)\)/g,
-    '($1&&$1.tagName==="LINK"&&typeof $1.href==="string"&&$1.href.includes("/assets/")?void 0:document.head.appendChild($1))'
-  );
+
 }
 
 const safeJs = bundledJs.replace(/<\/script>/gi, '<\\/script>');

@@ -1,3 +1,6 @@
+import {MeasurementReview} from './MeasurementReview';
+import {edgeOverlay} from '../../integration/edgeOverlay';
+import {deviceExchange,loadLibrary as loadInitialDevices} from '../../integration/deviceExchange';
 import React, { useEffect, useMemo, useState } from 'react';
 import { Activity, AlertTriangle, CheckCircle2, Download, Flame, Layers, Scale, X } from 'lucide-react';
 import type { TabState } from '../../types/models';
@@ -9,7 +12,7 @@ import {
   type DynoOperatingPointSnapshot,
   type MeasuredLossSnapshot,
   type PowerTempModel,
-} from '../../modules/thermalSimulation';
+} from '../../integration';
 import type {
   AutomotivePreset,
   MosfetDevice,
@@ -52,7 +55,7 @@ import { WccaDetailTab } from './WccaDetailTab';
 import { SweepTab } from './SweepTab';
 import { LibraryTab } from './LibraryTab';
 
-const DEVICES_STORAGE_KEY = 'mosfet_wcca_devices_v2';
+
 const CONFIG_STORAGE_KEY = 'mosfet_wcca_config_v4';
 const LEGACY_CONFIG_STORAGE_KEY = 'mosfet_wcca_config_v3';
 const PROJECT_META_STORAGE_KEY = 'mosfet_wcca_active_project_meta_v1';
@@ -66,6 +69,7 @@ interface SweepRange {
 }
 
 export interface MosSelectorAppProps {
+  getActiveScopeTab?: () => TabState | null | undefined;
   onSendTabToScope: (tab: TabState) => void;
   onOpenThermalMultiSource?: () => void;
   onNotify: (msg: string, level?: 'info' | 'warn' | 'error') => void;
@@ -77,21 +81,6 @@ function sanitizeSweepRange(range: SweepRange): SweepRange {
   const rawEnd = Number.isFinite(range.end) ? range.end : start + step;
   const end = Math.max(start + step, rawEnd);
   return { start, end, step };
-}
-
-function loadInitialDevices(): MosfetDevice[] {
-  try {
-    const raw = localStorage.getItem(DEVICES_STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed) && parsed.length > 0) {
-        return parsed;
-      }
-    }
-  } catch {
-    // ignore storage errors
-  }
-  return structuredClone(DEFAULT_DEVICES);
 }
 
 function loadInitialConfig(): OperatingConfig {
@@ -146,6 +135,7 @@ function findMatchingPresetId(cfg: OperatingConfig): string | null {
 }
 
 export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
+  getActiveScopeTab,
   onSendTabToScope,
   onOpenThermalMultiSource,
   onNotify,
@@ -186,8 +176,11 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
   const [measuredLossSnap, setMeasuredLossSnap] = useState<MeasuredLossSnapshot | null>(
     () => thermalSimHub.getSnapshot().latestMeasuredLoss,
   );
+  const [thermalCorner,setThermalCorner]=useState<'typ'|'min'|'max'>('typ');
   const [appliedDynoFp, setAppliedDynoFp] = useState<string | null>(null);
   const [showDynoPreviewModal, setShowDynoPreviewModal] = useState(false);
+  const [checkedLoss,setCheckedLoss]=useState<{key:string;value:MeasuredLossSnapshot}>();
+  useEffect(()=>{setCheckedLoss(undefined);},[measuredLossSnap?.id,activeIdx,committedCfg,devices]);
   const [showReconcileCard, setShowReconcileCard] = useState(true);
 
   useEffect(() => {
@@ -199,11 +192,7 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
   }, []);
 
   useEffect(() => {
-    try {
-      localStorage.setItem(DEVICES_STORAGE_KEY, JSON.stringify(devices));
-    } catch {
-      // ignore quota errors
-    }
+    deviceExchange.publish(devices);
   }, [devices]);
 
   useEffect(() => {
@@ -281,7 +270,9 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
   };
 
   const handleConfigChange = (patch: Partial<OperatingConfig>) => {
-    setCfg((prev) => ({ ...prev, ...patch }));
+    setAppliedDynoFp(null);
+    deviceExchange.send();
+    setCfg((prev) => ({ ...prev, ...patch, dynoModulation: undefined }));
     setActivePresetId(null);
     setActiveSavedConfigId(null);
   };
@@ -289,6 +280,8 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
   const handleApplyPreset = (preset: AutomotivePreset) => {
     const nextCfg = { ...cfg, ...structuredClone(preset.config) };
     const nextSweep = sanitizeSweepRange(preset.sweep);
+    setAppliedDynoFp(null);
+    deviceExchange.send();
     setCfg(nextCfg);
     setCommittedCfg(structuredClone(nextCfg));
     setSweepRange(nextSweep);
@@ -313,6 +306,8 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
     const found = savedConfigs.find((c) => c.id === id);
     if (!found) return;
     const restored = normalizeOperatingConfig(found.config);
+    setAppliedDynoFp(null);
+    deviceExchange.send();
     setCfg(restored);
     setCommittedCfg(structuredClone(restored));
     setActiveSavedConfigId(found.id);
@@ -330,6 +325,8 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
   const handleResetConfig = () => {
     const freshCfg = structuredClone(DEFAULT_CONFIG);
     const freshRange = { start: 5, end: 80, step: 5 };
+    setAppliedDynoFp(null);
+    deviceExchange.send();
     setCfg(freshCfg);
     setCommittedCfg(structuredClone(freshCfg));
     setSweepRange(freshRange);
@@ -450,6 +447,9 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
     const normalizedCfg = normalizeOperatingConfig(project.config);
     const sanitizedRange = sanitizeSweepRange(project.sweepRange);
     setDevices(clonedDevices);
+    setAppliedDynoFp(null);
+    thermalSimHub.beginProject();
+    deviceExchange.send();
     setCfg(normalizedCfg);
     setCommittedCfg(structuredClone(normalizedCfg));
     setActivePresetId(findMatchingPresetId(normalizedCfg));
@@ -483,6 +483,9 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
     const freshRange = { start: 5, end: 80, step: 5 };
     const allIdx = freshDevices.map((_, i) => i);
     setDevices(freshDevices);
+    setAppliedDynoFp(null);
+    thermalSimHub.beginProject();
+    deviceExchange.send();
     setCfg(freshCfg);
     setCommittedCfg(structuredClone(freshCfg));
     setActivePresetId(AUTOMOTIVE_PRESETS[0].id);
@@ -543,7 +546,13 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
 
   const handlePushWavePacket = (packet: WavePacket): boolean => {
     const built = convertWavePacketToScopeTab(packet);
-    onSendTabToScope(built.tab);
+    if (packet.options.align) {
+      const tab=getActiveScopeTab?.();
+      if (!tab) throw Error('请先打开参考波形并选中要对齐的通道。');
+      const side=packet.options.six?'ah':packet.side==='LOW_SIDE'?'ls':'hs';
+      const id=built.tab.mosSignalPrefix+packet.options.align.toLowerCase()+'_'+side;
+      onSendTabToScope(edgeOverlay(tab,built.tab,id,!packet.options.falling));
+    } else onSendTabToScope(built.tab);
     onNotify(
       `已推送 ${built.summary.partNumber} (${built.summary.model} · ${built.summary.cornerLabel}) ${built.summary.traceCount} 条波形至示波器：${built.summary.sampleCount.toLocaleString()} 点 · 交叠 ${built.summary.overlapW.toFixed(3)} W`,
       'info',
@@ -602,15 +611,25 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
               </span>
             </button>
           )}
+          <button className="text-xs text-cyan-300 disabled:opacity-50 cursor-pointer" disabled={isDirty || !devices[safeActiveIdx]}
+            onClick={()=>{
+              deviceExchange.send({device:devices[safeActiveIdx],cfg:committedCfg});
+              onNotify('已发送器件与驱动快照。在 FOC 测功台展开器件效率 MAP 查看。','info');
+            }}>发送至测功台</button>
+          <select className="bg-panel text-fg text-xs" aria-label="送热角点"  value={thermalCorner}
+            onChange={e=>setThermalCorner(e.target.value as typeof thermalCorner)}>
+            <option value="typ">送热 Typ</option><option value="max">Max 最劣单管</option><option value="min">Min</option>
+          </select>
           <button
             type="button"
+            disabled={isDirty}
             onClick={() => {
               const dev = devices[safeActiveIdx];
               if (!dev) return;
               const built = buildPowerTempModelFromMosWcca({
                 device: dev,
                 cfg: committedCfg,
-                channel: 'max',
+                channel: thermalCorner,
               });
               if (!built.ok || !built.model) {
                 onNotify(`无法生成 ${dev.meta.part_number} 的 P(T) 曲线：${built.error || '当前工况无有效损耗'}`, 'warn');
@@ -632,6 +651,7 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
           </button>
           <button
             type="button"
+            disabled={isDirty}
             onClick={() => {
               const targetIndices =
                 committedCompareIndices.length > 0 ? committedCompareIndices : [safeActiveIdx];
@@ -643,7 +663,7 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
                 const built = buildPowerTempModelFromMosWcca({
                   device: dev,
                   cfg: committedCfg,
-                  channel: 'max',
+                  channel: thermalCorner,
                 });
                 if (built.ok && built.model) {
                   builtModels.push(built.model);
@@ -695,30 +715,33 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
         />
 
         {/* Phase 2: Real-waveform Measured Loss vs WCCA Envelope Reconciliation Card */}
-        {measuredLossSnap && devices[safeActiveIdx] && (
+        {!isDirty && measuredLossSnap && devices[safeActiveIdx] && (
           (() => {
             const activeDev = devices[safeActiveIdx];
-            const report = reconcileMeasuredLossWithWcca(measuredLossSnap, activeDev, committedCfg);
+            const reviewKey=JSON.stringify([measuredLossSnap.id, measuredLossSnap.revision,activeDev,committedCfg]);
+            const accepted=checkedLoss?.key===reviewKey?checkedLoss.value:undefined;
+            const report = reconcileMeasuredLossWithWcca(accepted??measuredLossSnap, activeDev, committedCfg);
+            if(!accepted) report.overallStatus='not_available';
             if (!report.valid) return null;
-            const statusColor =
+            const statusColor = report.vdsPeakOverDerating?'border-rose-600 bg-rose-950/40':
               report.overallStatus === 'within_envelope'
                 ? 'border-emerald-600/50 bg-emerald-950/25'
                 : report.overallStatus === 'above_max'
                   ? 'border-rose-600/60 bg-rose-950/30'
                   : 'border-amber-600/60 bg-amber-950/25';
-            const statusText =
+            const statusText = report.vdsPeakOverDerating?'⚠ Vds 超过耐压降额上限':!accepted?'工况待确认':
               report.overallStatus === 'within_envelope'
                 ? '✓ 落在 WCCA [Min, Max] 包络内'
                 : report.overallStatus === 'above_max'
                   ? '⚠ 超出 WCCA Max 上限'
-                  : '● 低于 WCCA Min 下限';
+                  : report.overallStatus==='below_min' ? '● 低于 WCCA Min 下限' : '工况待核对';
             return (
               <div className={`mb-3 rounded-sm border px-3 py-2 text-xs ${statusColor}`}>
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-2">
                     <Scale className="w-3.5 h-3.5 text-cyan-300 shrink-0" />
                     <span className="font-semibold text-fg">
-                      实测损耗落点对账 · {activeDev.meta.part_number}
+                      波形损耗对账 · {activeDev.meta.part_number}
                     </span>
                     <span className="text-[11px] font-mono text-fg-secondary">
                       来源: {measuredLossSnap.label}
@@ -736,7 +759,9 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
                 </div>
                 {showReconcileCard && (
                   <div className="mt-2 space-y-1.5">
-                    <div className="overflow-x-auto">
+                    <MeasurementReview key={reviewKey} snapshot={measuredLossSnap} device={activeDev} cfg={committedCfg}
+                      onApply={value=>setCheckedLoss(value?{key:reviewKey,value}:undefined)}/>
+                    {accepted && <div className="overflow-x-auto">
                       <table className="w-full text-[11px] font-mono border-collapse">
                         <thead>
                           <tr className="border-b border-line/60 text-fg-muted text-left">
@@ -785,15 +810,15 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
                                     ? '包络内'
                                     : row.status === 'above_max'
                                       ? '超 Max'
-                                      : '低 Min'}
+                                      : row.status==='below_min'?'低 Min':'不可核对'}
                                 </td>
                               </tr>
                             ))}
                         </tbody>
                       </table>
-                    </div>
-                    <div className="text-[11px] text-fg-muted">{report.qrrDoubleCountGuardNote}</div>
-                    {report.warnings.map((w, idx) => (
+                    </div>}
+                    <div className="text-[11px] text-fg-muted">{accepted && report.qrrDoubleCountGuardNote}</div>
+                    {accepted && report.warnings.map((w, idx) => (
                       <div key={idx} className="text-[11px] text-amber-300">
                         ▲ {w}
                       </div>
@@ -995,6 +1020,7 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
                       setCommittedCfg(structuredClone(preview.nextCfg));
                       setActivePresetId(null);
                       setActiveSavedConfigId(null);
+                      deviceExchange.send();
                       setAppliedDynoFp(dynoSnapshot.fingerprint);
                       setShowDynoPreviewModal(false);
                       onNotify(

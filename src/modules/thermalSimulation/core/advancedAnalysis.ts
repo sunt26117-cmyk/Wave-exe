@@ -47,6 +47,13 @@ export function runCandidateThermalComparison(
     };
   }
 
+  // A fixed-power task does not say how a different device would be driven.
+  // In particular, a missing multiplier must never turn a cooling interval on.
+  const stages = baseJob.options.mode==='steady' ? baseJob.stages.slice(0,1) : baseJob.stages;
+  if (stages.some(st=>baseJob.model.sourceIds.some(id=>!Number.isFinite(st.modelScale?.[id])))) {
+    return {valid:false,topology:baseJob.model.topology,modelKind:baseJob.model.kind,
+      rows:[],bestCandidateId:null,warnings:['请明确指定各热源各阶段的 P(T) 倍率（关断为 0）。']};
+  }
   const rawRows: Omit<CandidateThermalComparisonRow, 'rank'>[] = [];
 
   for (const cand of candidates) {
@@ -77,7 +84,7 @@ export function runCandidateThermalComparison(
     };
 
     const res = solveThermalJob(job);
-    if (!res.valid && !res.thermalRunawayDetected) {
+    if (!res.valid || res.thermalRunawayDetected || !res.feedbackConverged) {
       rawRows.push({
         candidateId: cand.id,
         label: cand.label,
@@ -92,7 +99,7 @@ export function runCandidateThermalComparison(
         pStartTotalW: 0,
         pPeakTotalW: 0,
         totalEnergyJ: 0,
-        thermalRunawayDetected: false,
+        thermalRunawayDetected: res.thermalRunawayDetected,
         warnings: res.warnings,
         error: res.errors[0] || '求解失败',
       });
@@ -118,14 +125,18 @@ export function runCandidateThermalComparison(
         maxOverLimit = s.overLimitDurationSec;
       }
       pStartTotalW += s.pStartW;
-      pPeakTotalW += s.pPeakW;
+    }
+    for (let k=0;k<res.timeSec.length;k++) {
+      const total=res.sourceIds.reduce((sum,id)=>sum+res.powerSeriesW[id][k],0);
+      pPeakTotalW=Math.max(pPeakTotalW,total);
     }
 
     rawRows.push({
       candidateId: cand.id,
       label: cand.label,
       devicePartNumber: cand.devicePartNumber || cand.powerModel.devicePartNumber,
-      valid: true,
+      valid: minMargin===null || minMargin>=0,
+      error: minMargin!==null && minMargin<0 ? '超过设置温度上限' : undefined,
       hotspotSourceId: res.hotspotSourceId,
       hotspotMetric: res.hotspotMetric,
       tJPeakC: maxTJ,
@@ -251,7 +262,10 @@ export function lookupAllowablePowerScale(
     hi = Math.min(maxScale, hi * 2);
     hiRes = solveThermalJob(scaleJobPower(job, hi));
     iter += 1;
-    if (!hiRes.valid) break;
+    if (!hiRes.valid && !hiRes.thermalRunawayDetected) return {
+      valid:false,targetLimitC,metric:hiRes.hotspotMetric,scaleFactor:0,hotspotBasePowerW:0,
+      hotspotAllowablePowerW:0,hotspotSourceId:null,achievedPeakTempC:NaN,iterations:iter,
+      converged:false,note:hiRes.errors[0] || '功率反查求解失败。'};
   }
 
   if (hi >= maxScale && !hiRes.thermalRunawayDetected && hiRes.hotspotTempC < targetLimitC) {
@@ -262,11 +276,11 @@ export function lookupAllowablePowerScale(
       scaleFactor: hi,
       hotspotSourceId: hiRes.hotspotSourceId,
       hotspotBasePowerW: baseHotPowerW,
-      hotspotAllowablePowerW: baseHotPowerW * hi,
+      hotspotAllowablePowerW: hiRes.summaries.find(s=>s.sourceId===hiRes.hotspotSourceId)?.pPeakW ?? 0,
       achievedPeakTempC: hiRes.hotspotTempC,
       iterations: iter,
       converged: false,
-      note: `即使放大 ${maxScale}× 仍未触及 ${targetLimitC}°C（峰值 ${hiRes.hotspotTempC.toFixed(2)}°C），功率裕量极大。`,
+      note: `即使放大 ${maxScale}× 仍未触及 ${targetLimitC}°C（峰值 ${hiRes.hotspotTempC.toFixed(2)}°C），已到搜索边界，未确定上限。`,
     };
   }
 
@@ -278,9 +292,11 @@ export function lookupAllowablePowerScale(
     const mid = 0.5 * (lo + hi);
     const midRes = solveThermalJob(scaleJobPower(job, mid));
     iter += 1;
-    if (!midRes.valid) {
-      hi = mid;
-      continue;
+    if (!midRes.valid && !midRes.thermalRunawayDetected) {
+      return {valid:false,targetLimitC,metric:midRes.hotspotMetric,
+        scaleFactor:0,hotspotBasePowerW:0,hotspotAllowablePowerW:0,
+        hotspotSourceId:null,achievedPeakTempC:NaN,iterations:iter,converged:false,
+        note:midRes.errors[0] || '反查过程中求解无效。'};
     }
     const over = midRes.thermalRunawayDetected || midRes.hotspotTempC > targetLimitC;
     if (over) {
@@ -304,7 +320,7 @@ export function lookupAllowablePowerScale(
     bestRes.summaries.find((s) => s.sourceId === bestRes.hotspotSourceId) ?? bestRes.summaries[0];
 
   return {
-    valid: true,
+    valid: converged,
     targetLimitC,
     metric: bestRes.hotspotMetric,
     scaleFactor: bestScale,
@@ -327,7 +343,9 @@ export function lookupAllowablePulseDuration(
   targetLimitC: number,
   options?: { maxDurationSec?: number; minDurationSec?: number; maxIter?: number; tolC?: number },
 ): AllowableDurationLookupResult {
-  const maxDurationSec = options?.maxDurationSec ?? 600;
+  const requested = options?.maxDurationSec ?? 600;
+  const maxDurationSec = job.model.kind==='step_response' && !job.model.plateauVerified
+    ? Math.min(requested,job.model.timeSec.at(-1) ?? 0) : requested;
   const minDurationSec = options?.minDurationSec ?? 1e-3;
   const maxIter = options?.maxIter ?? 28;
   const tolC = options?.tolC ?? 0.1;
@@ -372,7 +390,7 @@ export function lookupAllowablePulseDuration(
         return (stg.fixedPowerW[sid] ?? 0) > 0;
       }),
     ) ?? job.stages[0];
-  if (!activeStage) {
+  if (!activeStage || !(maxDurationSec >= minDurationSec)) {
     return {
       valid: false,
       targetLimitC,
@@ -421,13 +439,14 @@ export function lookupAllowablePulseDuration(
       valid: true,
       targetLimitC,
       metric: resMax.hotspotMetric,
-      neverReachesLimit: true,
+      neverReachesLimit: false,
+      windowLimited: true,
       maxDurationSec,
       hotspotSourceId: resMax.hotspotSourceId,
       achievedPeakTempC: resMax.hotspotTempC,
       iterations: 1,
-      converged: true,
-      note: `持续加热 ${maxDurationSec} s 峰值仅 ${resMax.hotspotTempC.toFixed(2)}°C（未达 ${targetLimitC.toFixed(1)}°C），支持连续运行。`,
+      converged: false,
+      note: `单脉冲「${activeStage.label}」在 ${maxDurationSec} s 内峰值 ${resMax.hotspotTempC.toFixed(2)}°C。已到${maxDurationSec < requested ? '曲线有效期' : '搜索上限'}，无法推断连续运行。`,
     };
   }
 
@@ -438,13 +457,13 @@ export function lookupAllowablePulseDuration(
   let iter = 2;
   let converged = false;
 
-  if (bestRes.valid && (bestRes.thermalRunawayDetected || bestRes.hotspotTempC >= targetLimitC)) {
+  if (!bestRes.valid || bestRes.thermalRunawayDetected || bestRes.hotspotTempC >= targetLimitC) {
     return {
-      valid: true,
+      valid: false,
       targetLimitC,
       metric: bestRes.hotspotMetric,
       neverReachesLimit: false,
-      maxDurationSec: lo,
+      maxDurationSec: 0,
       hotspotSourceId: bestRes.hotspotSourceId,
       achievedPeakTempC: bestRes.hotspotTempC,
       iterations: iter,
@@ -457,9 +476,11 @@ export function lookupAllowablePulseDuration(
     const mid = 0.5 * (lo + hi);
     const midRes = evalAtDuration(mid);
     iter += 1;
-    if (!midRes.valid) {
-      hi = mid;
-      continue;
+    if (!midRes.valid && !midRes.thermalRunawayDetected) {
+      return {valid:false,targetLimitC,metric:midRes.hotspotMetric,neverReachesLimit:false,
+        maxDurationSec:0,
+        hotspotSourceId:null,achievedPeakTempC:NaN,iterations:iter,converged:false,
+        note:midRes.errors[0] || '反查过程中求解无效。'};
     }
     const over = midRes.thermalRunawayDetected || midRes.hotspotTempC > targetLimitC;
     if (over) {
@@ -480,7 +501,7 @@ export function lookupAllowablePulseDuration(
   }
 
   return {
-    valid: true,
+    valid: converged,
     targetLimitC,
     metric: bestRes.hotspotMetric,
     neverReachesLimit: false,

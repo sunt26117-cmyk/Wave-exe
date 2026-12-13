@@ -6,10 +6,10 @@
  * electro-thermal-ready PowerTempModel for Multi-Heat-Source Simulation.
  */
 
-import type { EvalChannel, MosfetDevice, OperatingConfig } from '../mosSelector/types';
-import { evaluateDevice } from '../mosSelector/wccaEngine';
-import type { PowerTempModel, PowerTempPoint } from '../../contracts/thermalContracts';
-import { createPowerTempModel } from './core/powerTempModel';
+import type { EvalChannel, MosfetDevice, OperatingConfig } from '../modules/mosSelector/types';
+import { evaluateDevice } from '../modules/mosSelector/wccaEngine';
+import type { PowerTempModel, PowerTempPoint } from '../contracts/thermalContracts';
+import { createPowerTempModel } from '../modules/thermalSimulation/core/powerTempModel';
 
 export const DEFAULT_WCCA_TEMP_GRID_C = [25, 50, 75, 100, 125, 150] as const;
 
@@ -46,18 +46,17 @@ export function buildPowerTempModelFromMosWcca(params: {
       tempC: tj,
       pTotalW: pTotal,
       pCondW: params.useBypass ? chRes.pBypass : chRes.parts.pCond,
-      pTurnOnW: params.useBypass ? 0 : chRes.parts.pSw * 0.5,
-      pTurnOffW: params.useBypass ? 0 : chRes.parts.pSw * 0.5,
+      // Only total overlap is identifiable from this aggregated WCCA value.
       pFreewheelW: params.useBypass ? 0 : chRes.parts.pDead + chRes.parts.pRr,
-      pUnclassifiedW: params.useBypass ? 0 : chRes.parts.pOss + chRes.parts.pGateMos,
+      pUnclassifiedW: params.useBypass ? 0 : chRes.parts.pSw + chRes.parts.pOss + chRes.parts.pGateMos,
     });
   }
 
-  if (points.length === 0) {
+  if (points.length !== grid.length) {
     return {
       ok: false,
       warnings,
-      error: `器件 ${params.device.meta.part_number} 在当前工况下未能生成有效温漂功耗点（可能存在欠驱动或脉宽不足）。`,
+      error: `器件 ${params.device.meta.part_number} 在当前工况下部分温度点无效，停止推送（可能存在欠驱动或脉宽不足）。`,
     };
   }
 
@@ -70,8 +69,10 @@ export function buildPowerTempModelFromMosWcca(params: {
     hasBreakdown: true,
     tempDomain: 'junction',
     points,
-    conditionLabel: `${modeLabel} · Vbus=${params.cfg.vbus.typ}V · ${cornerLabel}`,
+    conditionLabel: `${modeLabel} · ${params.cfg.vbus[channel]} V · ${params.cfg.iload[channel]} A · ${cornerLabel}`,
+    conditionKey: JSON.stringify({ modeLabel, channel, cfg: params.cfg }),
     devicePartNumber: params.device.meta.part_number,
+    packageName: params.device.meta.package,
   });
 
   return { ok: true, model, warnings };

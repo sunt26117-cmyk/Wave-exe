@@ -49,6 +49,56 @@ export function validateThermalJob(job: ThermalJob): ThermalValidationResult {
     }
   }
 
+  const reject = (field: string, message: string) => issues.push({severity: 'error', field, message});
+  const {cycles, dtMaxSec, mode} = job.options;
+  const stages = mode === 'steady' ? job.stages.slice(0,1) : job.stages;
+  if (mode === 'transient') {
+    const duration = stages.reduce((a,s)=>a+s.durationSec,0)*cycles;
+    if (!Number.isSafeInteger(cycles) || cycles < 1 || !Number.isFinite(duration) ||
+        stages.some(s=>!Number.isFinite(s.durationSec)||s.durationSec<0)) reject('stages','阶段时长或循环次数无效。');
+    if (dtMaxSec !== undefined && !(Number.isFinite(dtMaxSec) && dtMaxSec>0)) reject('dtMaxSec','最大步长须为正数。');
+    const budget = model.kind==='step_response' && job.options.enableElectroThermalFeedback &&
+      Object.values(job.sourceBindings).some(b=>b.mode==='temp_model') ? 8000 : 200000;
+    if (cycles*stages.length*12 + (dtMaxSec ? duration/dtMaxSec : 400)>budget)
+      reject('dtMaxSec','求解点数过多，请增大步长或缩短任务。');
+    if (model.kind==='step_response' && !model.plateauVerified &&
+        duration>model.timeSec[model.timeSec.length-1]*(1+1e-12))
+      reject('stages','时长超出 Zθ 数据范围。请缩短任务或补充实测数据，不使用末值外推。');
+  }
+  if (model.source==='WAVE-BoardFit') {
+    issues.push({severity:'warning',field:'model',message:'根据阶跃数据辨识的等效模型，实测范围 '+(model.pcbMeta?.measuredRangeNote??'未知')+'，范围外及稳态预测需独立验证。'});
+  }
+  if (model.kind==='step_response' && mode==='steady' && !model.plateauVerified)
+    reject('model','阶跃曲线末值未确认达到稳态，请使用瞬态模式或 Rθ 矩阵。');
+  for (const stage of stages) for (const id of model.sourceIds) {
+    const b=job.sourceBindings[id];
+    if (b && b.sourceId!==id) reject(id,'热源绑定 ID 不匹配。');
+    const value=b?.mode==='temp_model' ? stage.modelScale?.[id] ?? 1 : stage.fixedPowerW[id];
+    if (value===undefined || !Number.isFinite(value) || value<0)
+      reject(id, stage.label+' / '+id+' 缺少有效功率或倍率，请明确填写零或正值。');
+  }
+
+  const canonical = (s:string) => s.trim().toUpperCase().replace(/[ _-]/g,'');
+  // A generic package preset may omit dimensions, but two explicit
+  // footprints or different lead counts must never be equated.
+  const samePackage = (a:string,b:string) => {
+    const x=canonical(a),y=canonical(b);
+    const footprint=/\(\d+(?:\.\d+)?[X×]\d+(?:\.\d+)?(?:MM)?\)$/;
+    return x===y || x.replace(footprint,'')===y || y.replace(footprint,'')===x;
+  };
+  for (const id of model.sourceIds) {
+    const pkg = job.packageModels?.[id];
+    if (!pkg) continue;
+    const mos = job.sourceBindings[id]?.powerModel;
+    if (model.referencePlane !== 'pad') reject(id, id+' 已为结温参考面，不能再次串接封装。');
+    if (pkg.devicePartNumber && mos?.devicePartNumber && canonical(pkg.devicePartNumber)!==canonical(mos.devicePartNumber))
+      reject(id,id+' 封装模型限定的器件型号与损耗模型不匹配。');
+    if (pkg.packageName && mos?.packageName && !samePackage(pkg.packageName,mos.packageName))
+      reject(id,id+' 封装不匹配，热模型 '+pkg.packageName+'，器件 '+mos.packageName);
+    if (!pkg.packageName || !mos?.packageName)
+      issues.push({severity:'warning',field:id,message:id+' 未自动确认封装，请核实结到漏极焊盘路径与装配条件。'});
+  }
+
   // Validate per-source bindings & warn if temp_model is enabled on a pad-only model without package RC
   for (const id of model.sourceIds) {
     const binding = job.sourceBindings[id];
@@ -86,7 +136,7 @@ export function validateThermalJob(job: ThermalJob): ThermalValidationResult {
   const hasError = issues.some((i) => i.severity === 'error');
   return {
     valid: !hasError,
-    supportsSteady: true,
+    supportsSteady: model.kind!=='step_response'||!!model.plateauVerified,
     supportsTransient,
     supportsElectroThermal: true,
     issues,
@@ -133,6 +183,14 @@ export function solveThermalJob(job: ThermalJob): ThermalResult {
       result = solveStepResponseJob(job, job.model);
     } else {
       result = solveCoupledRcJob(job, job.model);
+    }
+    if (!result.feedbackConverged && !result.thermalRunawayDetected) {
+      result.valid = false;
+      result.errors.push('电热迭代未收敛，不可用于选型或反查。请减小步长或检查 P(T)。');
+    }
+    if (result.valid && (!Number.isFinite(result.hotspotTempC) || !Number.isFinite(result.totalInputEnergyJ))) {
+      result.valid=false;
+      result.errors.push('热求解产生非有限结果。');
     }
     const validationWarns = check.issues.filter((i) => i.severity === 'warning').map((i) => i.message);
     if (validationWarns.length > 0) {

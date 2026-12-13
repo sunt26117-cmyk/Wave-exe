@@ -16,12 +16,14 @@ import type {
   StepResponseThermalModel,
   ThermalJob,
   ThermalResult,
-  ThermalSourceSummary,
+
   ThermalValidationIssue,
 } from '../../../contracts/thermalContracts';
 import { evaluatePowerAtTemp } from './powerTempModel';
 import { normalizePackageRcToCauer } from './packageRc';
-import { solveDenseLinearSystem } from './rcNetworkSolver';
+import { solveDenseLinearSystem } from './numerics/linearSolve';
+import { buildTransientSummariesAndResult } from './transientResults';
+import { solveSteadyMatrixJob } from './steadyMatrixSolver';
 
 export function validateStepResponseModel(
   model: StepResponseThermalModel,
@@ -43,6 +45,9 @@ export function validateStepResponseModel(
   if (!Array.isArray(model.timeSec) || model.timeSec.length < 2) {
     issues.push({ severity: 'error', field: 'model.timeSec', message: '阶跃响应时间轴至少需要 2 个点。' });
   } else {
+    if (model.timeSec[0] < 0 || !model.timeSec.every(Number.isFinite)) {
+      issues.push({severity:'error',field:'model.timeSec',message:'时间轴须为非负有限数。'});
+    }
     for (let k = 1; k < model.timeSec.length; k++) {
       if (!(model.timeSec[k] > model.timeSec[k - 1])) {
         issues.push({ severity: 'error', field: 'model.timeSec', message: '阶跃响应时间轴必须严格单调递增。' });
@@ -61,7 +66,7 @@ export function validateStepResponseModel(
       }
       for (let j = 0; j < n; j++) {
         const curve = model.zCurvesKPerW[i][j];
-        if (!Array.isArray(curve) || curve.length !== tLen) {
+        if (!Array.isArray(curve) || curve.length !== tLen || curve.some(z => !Number.isFinite(z) || z < 0)) {
           issues.push({
             severity: 'error',
             field: `model.zCurvesKPerW[${i}][${j}]`,
@@ -149,108 +154,11 @@ export function solveStepResponseJob(
   const tAmbC = job.options.tAmbC;
   const warnings: string[] = [];
 
-  // Steady mode on step-response model evaluates the final plateau Z_ij(t_end)
   if (job.options.mode === 'steady') {
-    const tLast = model.timeSec.length - 1;
-    const steadyMatrix = model.zCurvesKPerW.map((row) => row.map((c) => c[tLast] ?? 0));
-    // Re-evaluate directly using plateau resistance matrix
-    const stage = job.stages[0] ?? { id: 'steady', label: '稳态', durationSec: 0, fixedPowerW: {} };
-    const pW = new Float64Array(n);
-    for (let i = 0; i < n; i++) {
-      const id = model.sourceIds[i];
-      const binding = job.sourceBindings[id];
-      if (binding?.mode === 'temp_model' && binding.powerModel) {
-        const scale = stage.modelScale?.[id] ?? 1;
-        pW[i] = evaluatePowerAtTemp(binding.powerModel, tAmbC).powerW * scale;
-      } else {
-        pW[i] = Math.max(0, stage.fixedPowerW[id] ?? 0);
-      }
-    }
-    const dTPad = new Float64Array(n);
-    const tPad = new Float64Array(n);
-    const tPadSeriesC: Record<string, Float64Array> = {};
-    const dTPadSeriesK: Record<string, Float64Array> = {};
-    const tJSeriesC: Record<string, Float64Array> = {};
-    const powerSeriesW: Record<string, Float64Array> = {};
-    const summaries: ThermalSourceSummary[] = [];
-
-    let hotspotId = model.sourceIds[0] ?? null;
-    let hotspotTemp = -Infinity;
-    let hotspotMetric: 'junction' | 'pad' = 'pad';
-
-    for (let i = 0; i < n; i++) {
-      const id = model.sourceIds[i];
-      let sum = 0;
-      for (let j = 0; j < n; j++) sum += steadyMatrix[i][j] * pW[j];
-      dTPad[i] = sum;
-      tPad[i] = tAmbC + sum;
-      const pkg = model.referencePlane === 'pad' ? job.packageModels?.[id] : null;
-      const normPkg = pkg ? normalizePackageRcToCauer(pkg) : null;
-      const hasJ = model.referencePlane === 'junction' || Boolean(normPkg?.valid);
-      const tJVal = normPkg?.valid ? tPad[i] + normPkg.totalRthKPerW * pW[i] : tPad[i];
-
-      tPadSeriesC[id] = new Float64Array([tPad[i]]);
-      dTPadSeriesK[id] = new Float64Array([dTPad[i]]);
-      powerSeriesW[id] = new Float64Array([pW[i]]);
-      if (hasJ) tJSeriesC[id] = new Float64Array([tJVal]);
-
-      const evalTemp = hasJ ? tJVal : tPad[i];
-      if (evalTemp > hotspotTemp) {
-        hotspotTemp = evalTemp;
-        hotspotId = id;
-        hotspotMetric = hasJ ? 'junction' : 'pad';
-      }
-      const limitC = job.sourceBindings[id]?.tempLimitC ?? null;
-      summaries.push({
-        sourceId: id,
-        padLabel: model.padLabels[i] || `PAD_${id}`,
-        hasJunctionModel: hasJ,
-        packageModelName: normPkg?.valid ? pkg?.name : undefined,
-        powerSourceLabel: `稳态 ${pW[i].toFixed(2)} W`,
-        tPadStartC: tPad[i],
-        tPadEndC: tPad[i],
-        tPadPeakC: tPad[i],
-        tPadPeakTimeSec: 0,
-        dTPadPeakK: dTPad[i],
-        tJStartC: hasJ ? tJVal : null,
-        tJEndC: hasJ ? tJVal : null,
-        tJPeakC: hasJ ? tJVal : null,
-        tJPeakTimeSec: hasJ ? 0 : null,
-        pStartW: pW[i],
-        pPeakW: pW[i],
-        pEndW: pW[i],
-        totalEnergyJ: 0,
-        tempLimitC: limitC,
-        minMarginC: limitC !== null ? limitC - evalTemp : null,
-        overLimitDurationSec: 0,
-      });
-    }
-
-    return {
-      jobId: job.jobId,
-      valid: true,
-      mode: 'steady',
-      modelKind: 'step_response',
-      topology: model.topology,
-      tAmbC,
-      sourceIds: [...model.sourceIds],
-      timeSec: new Float64Array([0]),
-      tPadSeriesC,
-      dTPadSeriesK,
-      tJSeriesC,
-      powerSeriesW,
-      stageBoundariesSec: [{ timeSec: 0, label: '稳态末值' }],
-      summaries,
-      totalInputEnergyJ: 0,
-      hotspotSourceId: hotspotId,
-      hotspotTempC: hotspotTemp,
-      hotspotMetric,
-      thermalRunawayDetected: false,
-      feedbackConverged: true,
-      maxFeedbackIterUsed: 1,
-      warnings,
-      errors: [],
-    };
+    if (!model.plateauVerified) throw new Error('Zθ 末值未确认达到稳态，请使用瞬态或独立 Rθ 矩阵。');
+    const matrix = { ...model, kind: 'steady_matrix' as const,
+      matrixKPerW: model.zCurvesKPerW.map(row => row.map(c => c[c.length-1])) };
+    return { ...solveSteadyMatrixJob({ ...job, model: matrix }, matrix), modelKind: model.kind };
   }
 
   // Expand stages across requested cycles
@@ -312,7 +220,7 @@ export function solveStepResponseJob(
   for (let sIdx = 0; sIdx < expanded.length; sIdx++) {
     const seg = expanded[sIdx];
     const dur = seg.tEnd - seg.tStart;
-    const steps = Math.max(1, Math.min(400, Math.ceil(dur / dtTarget)));
+    const steps = Math.max(1, Math.ceil(dur / dtTarget));
     for (let k = 1; k <= steps; k++) {
       const t = k === steps ? seg.tEnd : seg.tStart + (dur * k) / steps;
       timeList.push(t);
@@ -423,7 +331,7 @@ export function solveStepResponseJob(
         binding?.powerModel?.tempDomain === 'pad' || !hasJunction[i]
           ? tPadSeriesC[id][k - 1]
           : tJSeriesC[id][k - 1];
-      pCurr[i] = evalStagePower(i, st, guessTemp);
+      pCurr[i] = evalStagePower(i, st, useFeedback ? guessTemp : tAmbC);
     }
 
     const tPadTrial = new Float64Array(n);
@@ -544,137 +452,4 @@ export function solveStepResponseJob(
     warnings,
     errors: runaway ? [`瞬态阶跃求解超过热失控上限 (${runawayCutoffC}°C)。`] : [],
   });
-}
-
-/** Shared transient post-processor for both Step-Response and RC-Network solvers. */
-export function buildTransientSummariesAndResult(params: {
-  job: ThermalJob;
-  modelKind: ThermalResult['modelKind'];
-  topology: ThermalResult['topology'];
-  sourceIds: ThermalResult['sourceIds'];
-  padLabels: string[];
-  hasJunction: boolean[];
-  pkgNames: Array<string | undefined>;
-  timeSec: Float64Array;
-  tPadSeriesC: Record<string, Float64Array>;
-  dTPadSeriesK: Record<string, Float64Array>;
-  tJSeriesC: Record<string, Float64Array>;
-  powerSeriesW: Record<string, Float64Array>;
-  stageBoundariesSec: Array<{ timeSec: number; label: string }>;
-  runaway: boolean;
-  feedbackConverged: boolean;
-  maxFeedbackIterUsed: number;
-  warnings: string[];
-  errors: string[];
-}): ThermalResult {
-  const { job, sourceIds, padLabels, hasJunction, pkgNames, timeSec, tPadSeriesC, dTPadSeriesK, tJSeriesC, powerSeriesW } = params;
-  const n = sourceIds.length;
-  const numPts = timeSec.length;
-  const summaries: ThermalSourceSummary[] = [];
-  let totalInputEnergyJ = 0;
-  let hotspotSourceId = sourceIds[0] ?? null;
-  let hotspotTempC = -Infinity;
-  let hotspotMetric: 'junction' | 'pad' = 'pad';
-
-  for (let i = 0; i < n; i++) {
-    const id = sourceIds[i];
-    const binding = job.sourceBindings[id];
-    const padArr = tPadSeriesC[id];
-    const dTArr = dTPadSeriesK[id];
-    const pArr = powerSeriesW[id];
-    const jArr = hasJunction[i] ? tJSeriesC[id] : null;
-    const limitC = binding?.tempLimitC ?? null;
-
-    let tPadPeak = padArr[0];
-    let tPadPeakTime = timeSec[0];
-    let dTPadPeak = dTArr[0];
-    let tJPeak = jArr ? jArr[0] : null;
-    let tJPeakTime = jArr ? timeSec[0] : null;
-    let pPeak = pArr[0];
-    let energyJ = 0;
-    let overLimitSec = 0;
-
-    for (let k = 0; k < numPts; k++) {
-      if (padArr[k] > tPadPeak) {
-        tPadPeak = padArr[k];
-        tPadPeakTime = timeSec[k];
-      }
-      if (dTArr[k] > dTPadPeak) dTPadPeak = dTArr[k];
-      if (jArr && tJPeak !== null && jArr[k] > tJPeak) {
-        tJPeak = jArr[k];
-        tJPeakTime = timeSec[k];
-      }
-      if (pArr[k] > pPeak) pPeak = pArr[k];
-      if (k > 0) {
-        const dt = timeSec[k] - timeSec[k - 1];
-        // Piecewise constant over (t_{k-1}, t_k] uses powerSeriesW[k]
-        energyJ += pArr[k] * dt;
-        if (limitC !== null) {
-          const tVal = jArr ? jArr[k] : padArr[k];
-          if (tVal > limitC) overLimitSec += dt;
-        }
-      }
-    }
-
-    totalInputEnergyJ += energyJ;
-    const peakMetricTemp = jArr && tJPeak !== null ? tJPeak : tPadPeak;
-    if (peakMetricTemp > hotspotTempC) {
-      hotspotTempC = peakMetricTemp;
-      hotspotSourceId = id;
-      hotspotMetric = jArr ? 'junction' : 'pad';
-    }
-
-    summaries.push({
-      sourceId: id,
-      padLabel: padLabels[i] || `PAD_${id}`,
-      hasJunctionModel: hasJunction[i],
-      packageModelName: pkgNames[i],
-      powerSourceLabel:
-        binding?.mode === 'temp_model' && binding.powerModel
-          ? binding.powerModel.name
-          : `分段固定功率`,
-      tPadStartC: padArr[0],
-      tPadEndC: padArr[numPts - 1],
-      tPadPeakC: tPadPeak,
-      tPadPeakTimeSec: tPadPeakTime,
-      dTPadPeakK: dTPadPeak,
-      tJStartC: jArr ? jArr[0] : null,
-      tJEndC: jArr ? jArr[numPts - 1] : null,
-      tJPeakC: tJPeak,
-      tJPeakTimeSec: tJPeakTime,
-      pStartW: pArr[0],
-      pPeakW: pPeak,
-      pEndW: pArr[numPts - 1],
-      totalEnergyJ: energyJ,
-      tempLimitC: limitC,
-      minMarginC: limitC !== null ? limitC - peakMetricTemp : null,
-      overLimitDurationSec: overLimitSec,
-    });
-  }
-
-  return {
-    jobId: job.jobId,
-    valid: !params.runaway && params.errors.length === 0,
-    mode: 'transient',
-    modelKind: params.modelKind,
-    topology: params.topology,
-    tAmbC: job.options.tAmbC,
-    sourceIds: [...sourceIds],
-    timeSec,
-    tPadSeriesC,
-    dTPadSeriesK,
-    tJSeriesC,
-    powerSeriesW,
-    stageBoundariesSec: params.stageBoundariesSec,
-    summaries,
-    totalInputEnergyJ,
-    hotspotSourceId,
-    hotspotTempC: Number.isFinite(hotspotTempC) ? hotspotTempC : job.options.tAmbC,
-    hotspotMetric,
-    thermalRunawayDetected: params.runaway,
-    feedbackConverged: params.feedbackConverged,
-    maxFeedbackIterUsed: params.maxFeedbackIterUsed,
-    warnings: params.warnings,
-    errors: params.errors,
-  };
 }

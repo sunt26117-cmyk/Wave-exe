@@ -16,10 +16,10 @@ import type {
   ScopePowerWindowExtraction,
   ThermalPowerStage,
   ThermalSourceId,
-} from '../../../contracts/thermalContracts';
-import type { MosfetDevice, OperatingConfig } from '../../mosSelector/types';
-import { evaluateDevice } from '../../mosSelector/wccaEngine';
-import { integratePowerWaveformWindow } from './powerTempModel';
+} from '../contracts/thermalContracts';
+import type { MosfetDevice, OperatingConfig } from '../modules/mosSelector/types';
+import { evaluateDevice } from '../modules/mosSelector/wccaEngine';
+import { integratePowerWaveformWindow } from '../modules/thermalSimulation/core/powerTempModel';
 
 function classifyAgainstBand(
   measured: number | null | undefined,
@@ -112,17 +112,16 @@ export function reconcileMeasuredLossWithWcca(
         ? (measured.pTurnOnW ?? 0) + (measured.pTurnOffW ?? 0)
         : null;
 
-  // Rule #3 Qrr double-count guard:
-  // If measured Eon/P_on already includes Qrr & Eoss (standard Vds*Ids waveform integral),
-  // compare measured P_sw against WCCA (P_sw + P_rr + P_oss) instead of pure overlap P_sw alone!
-  const eonIncludesQrr = measured.eonIncludesQrr !== false;
-  const wccaSwMin = eonIncludesQrr ? pMin.parts.pSw + pMin.parts.pRr + pMin.parts.pOss : pMin.parts.pSw;
-  const wccaSwTyp = eonIncludesQrr ? pTyp.parts.pSw + pTyp.parts.pRr + pTyp.parts.pOss : pTyp.parts.pSw;
-  const wccaSwMax = eonIncludesQrr ? pMax.parts.pSw + pMax.parts.pRr + pMax.parts.pOss : pMax.parts.pSw;
-
-  const qrrDoubleCountGuardNote = eonIncludesQrr
-    ? '已启用防重复计入保护：波形积分 Eon 已包含反向恢复 Qrr 与输出电容 Eoss，开关损耗对账基准已自动对齐为 WCCA (P_sw + P_rr + P_oss)，不重复叠加 Qrr。'
-    : '当前标记为纯开关交叠损耗（不含 Qrr/Eoss），开关损耗对账基准使用 WCCA 纯交叠 P_sw。';
+  const known = measured.eonIncludesQrr !== undefined && measured.eonIncludesEoss !== undefined;
+  const overlap = (parts: typeof pTyp.parts) => !known ? null : parts.pSw
+    + (measured.eonIncludesQrr ? parts.pRr : 0) + (measured.eonIncludesEoss ? parts.pOss : 0);
+  const [wccaSwMin, wccaSwTyp, wccaSwMax] = [pMin,pTyp,pMax].map(point=>overlap(point.parts));
+  const qrrDoubleCountGuardNote = known
+    ? `按积分边界对齐，不重复叠加 Qrr。Qrr ${measured.eonIncludesQrr?'已含':'未含'}，Eoss ${measured.eonIncludesEoss?'已含':'未含'}。`
+    : 'Qrr 或 Eoss 的积分边界未知，暂停开关分项对账。';
+  if (!known) warnings.push(qrrDoubleCountGuardNote);
+  if (!measured.devicePartNumber) warnings.push('未关联测量型号，请核对器件、工况和来源。');
+  if (measured.tempC===undefined) warnings.push('测量温度未知，当前采用工程温度，仅供参考。');
 
   const rows: LossReconciliationMetricRow[] = [
     {
@@ -149,7 +148,7 @@ export function reconcileMeasuredLossWithWcca(
     },
     {
       key: 'pSw',
-      label: eonIncludesQrr ? '开关总损耗 P_sw(含Qrr/Eoss)' : '开关交叠损耗 P_sw',
+      label: '开关损耗（按积分边界）',
       unit: 'W',
       measured: measuredSw,
       wccaMin: wccaSwMin,
@@ -157,7 +156,7 @@ export function reconcileMeasuredLossWithWcca(
       wccaMax: wccaSwMax,
       diffVsTypPct: pctDiff(measuredSw, wccaSwTyp),
       status: classifyAgainstBand(measuredSw, wccaSwMin, wccaSwMax),
-      note: eonIncludesQrr ? '对齐 WCCA P_sw+P_rr+P_oss' : '对齐 WCCA P_sw',
+      note: qrrDoubleCountGuardNote,
     },
     {
       key: 'pFreewheel',
@@ -197,8 +196,10 @@ export function reconcileMeasuredLossWithWcca(
     }
   }
 
-  const totalStatus = rows[0].status;
-  if (totalStatus === 'above_max') {
+  const mismatched = measured.devicePartNumber && measured.devicePartNumber!==device.meta.part_number;
+  if (mismatched) warnings.push('测量型号不匹配，禁止作为本器件的标定结果。');
+  const totalStatus = mismatched ? 'not_available' : vdsPeakOverDerating ? 'above_max' : rows[0].status;
+  if (rows[0].status === 'above_max') {
     warnings.push(
       `实测总损耗 (${measured.pTotalW.toFixed(3)}W) 高于 WCCA Max 包络 (${pMax.pPwmTotal.toFixed(3)}W)，建议检查寄生电感、驱动电流降额、实测结温或电流采样标定。`,
     );
@@ -251,15 +252,9 @@ function unitScaleToWatts(unit?: string): number {
   return 1;
 }
 
-/**
- * Extracts a Joule-conserving ThermalPowerStage from oscilloscope waveform channel(s)
- * over the selected time window [windowStartSec, windowEndSec].
- *
- * Matching rules:
- * 1. If power channels explicitly match source IDs (e.g. `P_Q1`, `Power_AH`, `AL_loss`), map each directly.
- * 2. Otherwise, if a single power channel (or total/primary power channel) is found, apply its average
- *    power cleanly across all target sourceIds and emit an informational note.
- */
+export type ScopeAllocation = 'mapped' | 'split' | 'replicate' | ThermalSourceId;
+
+/** Default is strict per-device mapping. Broadcasting requires explicit consent. */
 export function extractMissionStageFromScopeChannels(params: {
   channels: ScopePowerChannelLike[];
   windowStartSec: number;
@@ -267,187 +262,70 @@ export function extractMissionStageFromScopeChannels(params: {
   sourceIds: readonly ThermalSourceId[];
   stageLabel?: string;
   explicitChannelName?: string;
+  allocation?: ScopeAllocation;
 }): ScopePowerWindowExtraction {
-  const { channels, windowStartSec, windowEndSec, sourceIds, stageLabel, explicitChannelName } = params;
-  const warnings: string[] = [];
-  const errors: string[] = [];
-
-  if (!channels || channels.length === 0) {
-    return {
-      valid: false,
-      windowStartSec,
-      windowEndSec,
-      durationSec: 0,
-      stage: null,
-      perSourceEnergyJ: {},
-      perSourceAvgPowerW: {},
-      matchedChannels: [],
-      totalEnergyJ: 0,
-      warnings,
-      errors: ['当前示波器标签页没有可用通道。'],
-    };
-  }
-
-  const t0 = Math.min(windowStartSec, windowEndSec);
-  const t1 = Math.max(windowStartSec, windowEndSec);
-  if (!(t1 > t0)) {
-    return {
-      valid: false,
-      windowStartSec: t0,
-      windowEndSec: t1,
-      durationSec: 0,
-      stage: null,
-      perSourceEnergyJ: {},
-      perSourceAvgPowerW: {},
-      matchedChannels: [],
-      totalEnergyJ: 0,
-      warnings,
-      errors: ['选区时间宽度必须大于 0（请拖动 X1/X2 游标或确保波形时长 > 0）。'],
-    };
-  }
-
-  const candidatePowerChannels = explicitChannelName
-    ? channels.filter((c) => c.name === explicitChannelName)
-    : channels.filter(isLikelyPowerChannel);
-
-  if (candidatePowerChannels.length === 0) {
-    return {
-      valid: false,
-      windowStartSec: t0,
-      windowEndSec: t1,
-      durationSec: t1 - t0,
-      stage: null,
-      perSourceEnergyJ: {},
-      perSourceAvgPowerW: {},
-      matchedChannels: [],
-      totalEnergyJ: 0,
-      warnings,
-      errors: ['未在当前示波器标签页中识别到功率通道（单位 W 或名称含 P / Power / 功率 / 损耗）。可先用数学通道计算 Vds×Ids。'],
-    };
-  }
-
-  // Try matching per-source channels first
-  const matchedBySource = new Map<ThermalSourceId, ScopePowerChannelLike>();
-  for (const sid of sourceIds) {
-    const rx = new RegExp(`(?:^|[^a-z0-9])p?_?${sid.toLowerCase()}(?:[^a-z0-9]|$)`, 'i');
-    const found = candidatePowerChannels.find((ch) => rx.test(ch.name));
-    if (found) {
-      matchedBySource.set(sid, found);
-    }
-  }
-
-  const fixedPowerW: Partial<Record<ThermalSourceId, number>> = {};
-  const perSourceEnergyJ: Partial<Record<ThermalSourceId, number>> = {};
-  const perSourceAvgPowerW: Partial<Record<ThermalSourceId, number>> = {};
-  const matchedChannels: Array<{
-    sourceId: ThermalSourceId;
-    channelName: string;
-    avgPowerW: number;
-    energyJ: number;
-  }> = [];
-
-  let effectiveDuration = t1 - t0;
-  let totalEnergyJ = 0;
-
-  const toFloat64 = (arr: ArrayLike<number>): Float64Array =>
-    arr instanceof Float64Array ? arr : Float64Array.from(arr);
-
-  if (matchedBySource.size > 0) {
-    for (const sid of sourceIds) {
-      const ch = matchedBySource.get(sid);
-      if (!ch) {
-        fixedPowerW[sid] = 0;
-        perSourceEnergyJ[sid] = 0;
-        perSourceAvgPowerW[sid] = 0;
-        continue;
-      }
-      const scale = unitScaleToWatts(ch.unit);
-      const stats = integratePowerWaveformWindow(toFloat64(ch.t), toFloat64(ch.v), t0, t1);
-      if (!stats.valid || stats.sampleCount < 2 || stats.durationSec <= 0) {
-        warnings.push(`通道 ${ch.name} 在 [${t0.toExponential(2)}, ${t1.toExponential(2)}] s 内采样点不足，已按 0 W 计。`);
-        fixedPowerW[sid] = 0;
-        perSourceEnergyJ[sid] = 0;
-        perSourceAvgPowerW[sid] = 0;
-        continue;
-      }
-      const avgW = Math.max(0, stats.avgPowerW * scale);
-      const eJ = Math.max(0, stats.energyJ * scale);
-      effectiveDuration = stats.durationSec;
-      fixedPowerW[sid] = avgW;
-      perSourceAvgPowerW[sid] = avgW;
-      perSourceEnergyJ[sid] = eJ;
-      totalEnergyJ += eJ;
-      matchedChannels.push({
-        sourceId: sid,
-        channelName: ch.name,
-        avgPowerW: avgW,
-        energyJ: eJ,
-      });
-    }
-    if (matchedBySource.size < sourceIds.length) {
-      warnings.push(
-        `仅匹配到 ${matchedBySource.size}/${sourceIds.length} 路分立功率通道，其余管子已置 0 W（可在任务剖面表格中手动补全）。`,
-      );
+  const {sourceIds, windowStartSec, windowEndSec, explicitChannelName, allocation='mapped'}=params;
+  const warnings:string[]=[];
+  const fail=(error:string):ScopePowerWindowExtraction=>({
+    valid:false, stage:null, windowStartSec,windowEndSec,durationSec:0,
+    perSourceEnergyJ:{},perSourceAvgPowerW:{},matchedChannels:[],totalEnergyJ:0,warnings,errors:[error]
+  });
+  const channels=params.channels.filter(c=>explicitChannelName ? c.name===explicitChannelName : isLikelyPowerChannel(c));
+  if (!channels.length || !sourceIds.length) return fail('没有可用功率通道或目标热源。');
+  if (new Set(sourceIds).size!==sourceIds.length) return fail('热源 ID 重复。');
+  const mapping=new Map<ThermalSourceId,ScopePowerChannelLike>();
+  if (allocation==='mapped') {
+    for (const id of sourceIds) {
+      const rx=new RegExp('(?:^|[^a-z0-9])p?_?'+id+'(?:[^a-z0-9]|$)','i');
+      const found=channels.filter(ch=>rx.test(ch.name));
+      if (found.length!==1 || [...mapping.values()].includes(found[0]))
+        return fail(id+' 功率通道缺失或不唯一。请按位号绑定，或明确选择单路分配方式。');
+      mapping.set(id,found[0]);
     }
   } else {
-    // Broadcast first recognized power channel to all sources
-    const primary = candidatePowerChannels[0];
-    const scale = unitScaleToWatts(primary.unit);
-    const stats = integratePowerWaveformWindow(toFloat64(primary.t), toFloat64(primary.v), t0, t1);
-    if (!stats.valid || stats.sampleCount < 2 || stats.durationSec <= 0) {
-      return {
-        valid: false,
-        windowStartSec: t0,
-        windowEndSec: t1,
-        durationSec: t1 - t0,
-        stage: null,
-        perSourceEnergyJ: {},
-        perSourceAvgPowerW: {},
-        matchedChannels: [],
-        totalEnergyJ: 0,
-        warnings,
-        errors: [`功率通道 ${primary.name} 在选定时间窗口内有效点数不足。`],
-      };
-    }
-    const avgW = Math.max(0, stats.avgPowerW * scale);
-    const eJ = Math.max(0, stats.energyJ * scale);
-    effectiveDuration = stats.durationSec;
-    for (const sid of sourceIds) {
-      fixedPowerW[sid] = avgW;
-      perSourceAvgPowerW[sid] = avgW;
-      perSourceEnergyJ[sid] = eJ;
-      totalEnergyJ += eJ;
-      matchedChannels.push({
-        sourceId: sid,
-        channelName: primary.name,
-        avgPowerW: avgW,
-        energyJ: eJ,
-      });
-    }
-    warnings.push(
-      `已提取单路功率通道「${primary.name}」均功 ${avgW.toFixed(3)} W（单管能量 ${eJ.toFixed(4)} J）并均分赋给全部 ${sourceIds.length} 颗 MOS（如仅单管发热请在任务表修改）。`,
-    );
+    if (channels.length!==1) return fail('请选择唯一的输入功率通道。');
+    if (allocation!=='split' && allocation!=='replicate' && !sourceIds.includes(allocation))
+      return fail('目标热源不存在。');
+    for(const id of sourceIds) mapping.set(id,channels[0]);
+    if (allocation==='replicate') warnings.push('按单管功率复制到每个位置，整板能量按管数放大。');
   }
-
-  const stage: ThermalPowerStage = {
-    id: `scope_stg_${Date.now().toString(36)}`,
-    label: stageLabel || `示波器选区 (${effectiveDuration >= 1 ? `${effectiveDuration.toFixed(2)}s` : `${(effectiveDuration * 1e3).toFixed(2)}ms`})`,
-    durationSec: effectiveDuration,
-    fixedPowerW,
-    modelScale: Object.fromEntries(sourceIds.map((sid) => [sid, 1])),
+  let t0=Math.min(windowStartSec,windowEndSec),t1=Math.max(windowStartSec,windowEndSec);
+  const start=t0,end=t1;
+  for(const ch of new Set(mapping.values())) {
+    if (ch.t.length!==ch.v.length || ch.t.length<2) return fail(ch.name+' 采样点无效。');
+    for(let k=0;k<ch.t.length;k++) {
+      if (!Number.isFinite(ch.t[k]) || !Number.isFinite(ch.v[k]) || (k>0 && ch.t[k]<=ch.t[k-1]))
+        return fail(ch.name+' 存在非有限值或重复、倒序时间戳。');
+    }
+    t0=Math.max(t0,ch.t[0]);
+    t1=Math.min(t1,ch.t[ch.t.length-1]);
+  }
+  const durationSec=t1-t0;
+  if (!(durationSec>0) || !Number.isFinite(durationSec)) return fail('功率通道与选区没有公共时间段。');
+  if (t0!==start || t1!==end) warnings.push('已裁至所有通道的公共区间 '+t0+' ~ '+t1+' s。');
+  const perSourceEnergyJ:ScopePowerWindowExtraction['perSourceEnergyJ']={};
+  const fixedPowerW:ThermalPowerStage['fixedPowerW']={};
+  const matchedChannels:ScopePowerWindowExtraction['matchedChannels']=[];
+  let totalEnergyJ=0;
+  const cache=new Map<ScopePowerChannelLike,number>();
+  for (const [sourceId,ch] of mapping) {
+    if (!cache.has(ch)) {
+      const stats=integratePowerWaveformWindow(Float64Array.from(ch.t),Float64Array.from(ch.v),t0,t1);
+      if (!stats.valid || !Number.isFinite(stats.energyJ) || stats.energyJ<0) return fail(ch.name+' 积分无效或平均耗散为负，请检查极性。');
+      cache.set(ch,stats.energyJ*unitScaleToWatts(ch.unit));
+    }
+    const weight=allocation==='split' ? 1/sourceIds.length :
+      allocation==='mapped' || allocation==='replicate' || allocation===sourceId ? 1 : 0;
+    const energyJ=cache.get(ch)!*weight, avgPowerW=energyJ/durationSec;
+    perSourceEnergyJ[sourceId]=energyJ;
+    fixedPowerW[sourceId]=avgPowerW;
+    totalEnergyJ+=energyJ;
+    matchedChannels.push({sourceId,channelName:ch.name,avgPowerW,energyJ});
+  }
+  const stage:ThermalPowerStage={
+    id:'scope_'+Date.now().toString(36),label:params.stageLabel||'示波器 '+allocation,
+    durationSec,fixedPowerW
   };
-
-  return {
-    valid: true,
-    windowStartSec: t0,
-    windowEndSec: t1,
-    durationSec: effectiveDuration,
-    stage,
-    perSourceEnergyJ,
-    perSourceAvgPowerW,
-    matchedChannels,
-    totalEnergyJ,
-    warnings,
-    errors,
-  };
+  return {valid:true,windowStartSec:t0,windowEndSec:t1,durationSec,stage,perSourceEnergyJ,
+    perSourceAvgPowerW:fixedPowerW,matchedChannels,totalEnergyJ,warnings,errors:[]};
 }

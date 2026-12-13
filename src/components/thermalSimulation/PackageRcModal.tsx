@@ -11,7 +11,7 @@ import {
   createPackageRcModel,
   normalizePackageRcToCauer,
   parsePackageRcText,
-} from '../../modules/thermalSimulation/core/packageRc';
+} from '../../modules/thermalSimulation';
 
 export interface PackageRcModalSourceItem {
   id: ThermalSourceId;
@@ -54,6 +54,8 @@ export const PackageRcModal: React.FC<PackageRcModalProps> = ({
   onClose,
 }) => {
   const [target, setTarget] = useState<ThermalSourceId | 'ALL'>(initialTargetId);
+  const [pkgName,setPkgName] = useState('');
+  const [part,setPart] = useState('');
   const [name, setName] = useState<string>(DEFAULT_PACKAGE_RC_PRESETS[0].name);
   const [form, setForm] = useState<PackageRcForm>('cauer');
   const [secondColMode, setSecondColMode] = useState<'c' | 'tau'>('c');
@@ -72,12 +74,12 @@ export const PackageRcModal: React.FC<PackageRcModalProps> = ({
         ? packageModels[initialTargetId]
         : sources.map((s) => packageModels[s.id]).find(Boolean);
     if (seedModel) {
-      setName(seedModel.name);
+      setPkgName(seedModel.packageName ?? ''); setPart(seedModel.devicePartNumber ?? ''); setName(seedModel.name);
       setForm(seedModel.form);
       setStages(padTo4Stages(seedModel.stages));
     } else {
       const preset = DEFAULT_PACKAGE_RC_PRESETS[0];
-      setName(preset.name);
+      setPkgName(preset.packageName ?? ''); setPart(preset.devicePartNumber ?? ''); setName(preset.name);
       setForm(preset.form);
       setStages(padTo4Stages(preset.stages));
     }
@@ -93,7 +95,7 @@ export const PackageRcModal: React.FC<PackageRcModalProps> = ({
     const model = createPackageRcModel({
       name: name.trim() || '4阶 结→焊盘 RC',
       form,
-      stages: validStages,
+      stages: validStages, packageName:pkgName.trim()||undefined, devicePartNumber:part.trim()||undefined,
       source: form === 'foster' ? 'UserFoster4Stage' : 'UserCauer4Stage',
     });
     const norm = normalizePackageRcToCauer(model);
@@ -101,7 +103,7 @@ export const PackageRcModal: React.FC<PackageRcModalProps> = ({
       return { model: null, cauerStages: [] as RcStageSpec[], error: norm.errors.join('；') };
     }
     return { model, cauerStages: norm.stages, error: null };
-  }, [name, form, stages]);
+  }, [name, form, stages, pkgName, part]);
 
   if (!open) return null;
 
@@ -110,7 +112,7 @@ export const PackageRcModal: React.FC<PackageRcModalProps> = ({
     setFeedback(null);
     if (nextTarget !== 'ALL' && packageModels[nextTarget]) {
       const existing = packageModels[nextTarget]!;
-      setName(existing.name);
+      setPkgName(existing.packageName ?? ''); setPart(existing.devicePartNumber ?? ''); setName(existing.name);
       setForm(existing.form);
       setStages(padTo4Stages(existing.stages));
     }
@@ -127,7 +129,7 @@ export const PackageRcModal: React.FC<PackageRcModalProps> = ({
   const handleApplyPreset = (presetIdx: number) => {
     const p = DEFAULT_PACKAGE_RC_PRESETS[presetIdx];
     if (!p) return;
-    setName(p.name);
+    setPkgName(p.packageName ?? ''); setPart(p.devicePartNumber ?? ''); setName(p.name);
     setForm(p.form);
     setStages(padTo4Stages(p.stages));
     setFeedback({ type: 'ok', text: `已载入预设「${p.name}」` });
@@ -147,7 +149,7 @@ export const PackageRcModal: React.FC<PackageRcModalProps> = ({
       setFeedback({ type: 'err', text: parsed.error || '解析失败' });
       return;
     }
-    setName(parsed.model.name);
+    setPkgName(parsed.model.packageName ?? ''); setPart(parsed.model.devicePartNumber ?? ''); setName(parsed.model.name);
     setForm(parsed.model.form);
     setStages(padTo4Stages(parsed.model.stages));
     setFeedback({
@@ -217,6 +219,10 @@ export const PackageRcModal: React.FC<PackageRcModalProps> = ({
 
         {/* Body */}
         <div className="p-4 overflow-y-auto space-y-3 text-xs flex-1 min-h-0">
+          <div className="flex flex-wrap gap-2">封装
+            <input className="bg-well border border-line" placeholder="与器件库一致" value={pkgName} onChange={e=>setPkgName(e.target.value)}/>
+            限定型号 <input className="bg-well border border-line" placeholder="可选" value={part} onChange={e=>setPart(e.target.value)}/>
+            <span className="text-amber-300">仅用结到漏极焊盘数据，请勿用结到环境或顶壳热阻。</span></div>
           {/* Target MOS Selector Strip */}
           <div className="bg-well border border-line rounded-sm p-2.5 space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">

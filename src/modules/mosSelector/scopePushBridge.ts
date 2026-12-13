@@ -56,6 +56,7 @@ function isDefaultVisibleSignal(
   packet: WavePacket,
   run: WavePacketRun,
 ): boolean {
+  if (packet.options.six) return /^(Vgs_A[HL]|Vds_AH|I_load_[ABC])$/.test(sigName);
   const isLowSide = packet.side === 'LOW_SIDE';
   if (packet.options.overlay) {
     return isLowSide
@@ -198,6 +199,8 @@ export function convertWavePacketToScopeTab(packet: WavePacket): MosWccaPushBuil
       sampleRate: fs,
     };
 
+    // Each of the three adaptive phase clocks is shared by 16 traces.
+    const clocks = new Map<Float64Array,SamplingMetadata>([[t,meta]]);
     const cornerTag = run.channel.toUpperCase();
 
     for (const trace of run.capture.traces) {
@@ -208,7 +211,7 @@ export function convertWavePacketToScopeTab(packet: WavePacket): MosWccaPushBuil
       const visible = isDefaultVisibleSignal(trace.name, packet, run);
       if (visible) visibleTraceCount++;
 
-      const isPower = POWER_SIGNALS.has(trace.name);
+      const isPower = POWER_SIGNALS.has(trace.name) || trace.unit==='W';
       const color = getRawPaletteColor(themeId, colorIdx++);
       const expr =
         trace.name === 'P_HS'
@@ -219,6 +222,11 @@ export function convertWavePacketToScopeTab(packet: WavePacket): MosWccaPushBuil
               ? 'Vbus * I_branch(t) * f_I(t) * f_V(t)'
               : undefined;
 
+      if (!clocks.has(trace.t)) clocks.set(trace.t,{
+        ...meta,...analyzeSamplingQuality(trace.t),gapIndices:[],gapCount:0,
+        sampleRate:null,timebasePolicy:'adaptive-solver',dataProvenance:'simulated_switching',
+      });
+      maxSampleCount=Math.max(maxSampleCount,trace.t.length);
       channels[id] = makeScopeChannel(
         id,
         displayName,
@@ -228,7 +236,7 @@ export function convertWavePacketToScopeTab(packet: WavePacket): MosWccaPushBuil
         trace.v,
         fs,
         dt,
-        meta,
+        clocks.get(trace.t)!,
         visible,
         {
           isMath: isPower,
@@ -243,7 +251,7 @@ export function convertWavePacketToScopeTab(packet: WavePacket): MosWccaPushBuil
   });
 
   // Choose sensible active & trigger channels
-  const sideSuffix = packet.side === 'LOW_SIDE' ? 'ls' : 'hs';
+  const sideSuffix = packet.options.six ? 'ah' : packet.side === 'LOW_SIDE' ? 'ls' : 'hs';
   const preferredActive = isOverlay
     ? `mos_${primaryRun.channel}_vds_${sideSuffix}`
     : `mos_vds_${sideSuffix}`;
@@ -267,7 +275,7 @@ export function convertWavePacketToScopeTab(packet: WavePacket): MosWccaPushBuil
     primaryTime.length > 1 ? primaryTime[primaryTime.length - 1] - primaryTime[0] : 0;
 
   const idTrace =
-    primaryRun.capture.traces.find((tr) => tr.name === (packet.side === 'LOW_SIDE' ? 'Id_LS' : 'Id_HS')) ??
+    primaryRun.capture.traces.find((tr) => tr.name === (packet.options.six?'Id_AH':packet.side === 'LOW_SIDE' ? 'Id_LS' : 'Id_HS')) ??
     primaryRun.capture.traces.find((tr) => tr.name === 'I_load');
   let iPeakA = 0;
   if (idTrace) {
@@ -293,6 +301,7 @@ export function convertWavePacketToScopeTab(packet: WavePacket): MosWccaPushBuil
   const tab: TabState = {
     id: `mos_wcca_${Date.now()}_${Math.floor(Math.random() * 10000)}`,
     fileName,
+    mosSignalPrefix: isOverlay ? 'mos_'+primaryRun.channel+'_' : 'mos_',
     channels,
     drawOrder,
     activeChannelId,

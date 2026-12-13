@@ -1,3 +1,4 @@
+import {InverterMap} from './InverterMap';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Download, PanelLeftClose, PanelLeftOpen, X } from 'lucide-react';
 import {
@@ -705,6 +706,7 @@ export const FocDynoLabApp: React.FC<FocDynoLabAppProps> = ({
         </div>
       )}
 
+      <InverterMap params={params} apply={patch=>{setParams(prev=>({...prev,...patch}));setIsParamsDemo(false);}}/>
       {/* Main Split Console */}
       <div className="flex flex-1 flex-col lg:flex-row">
         {sidebarOpen && (

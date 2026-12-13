@@ -1,3 +1,6 @@
+import {BoardImport} from './BoardImport';
+import {useThermalTask} from './useThermalTask';
+import thermalLicense from '../../modules/thermalSimulation/core/numerics/TherMOS-LICENSE.txt?raw';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
@@ -45,16 +48,12 @@ import {
   DEFAULT_PACKAGE_RC_PRESETS,
   evaluatePowerAtTemp,
   extractMissionStageFromScopeChannels,
-  lookupAllowablePowerScale,
-  lookupAllowablePulseDuration,
   parseSteadyMatrixText,
   parseThermalProject,
-  runCandidateThermalComparison,
   serializeThermalProject,
-  solveThermalJob,
   thermalSimHub,
   validateThermalJob,
-} from '../../modules/thermalSimulation';
+} from '../../integration';
 import { PackageRcModal } from './PackageRcModal';
 
 export interface MultiHeatSourcePanelProps {
@@ -334,6 +333,7 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
   onNotify,
 }) => {
   const projectFileInputRef = useRef<HTMLInputElement>(null);
+  const projectRevision = useRef(thermalSimHub.getSnapshot().projectRevision);
   const [powerModels, setPowerModels] = useState<PowerTempModel[]>(
     () => thermalSimHub.getSnapshot().powerModels,
   );
@@ -343,6 +343,13 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
 
   useEffect(() => {
     return thermalSimHub.subscribe((snap) => {
+      if (projectRevision.current !== snap.projectRevision) {
+        projectRevision.current=snap.projectRevision;
+        // Keep user-authored tasks and board data. A missing model must fail
+        // validation until the user rebinds or explicitly chooses fixed watts.
+        setBulkPowerModelId(''); setResult(null);
+        onNotify('已切换工程，原功率快照已隔离，请核对功率绑定、板级任务和封装。','warn');
+      }
       setPowerModels(snap.powerModels);
       setExtractedRcSlots(snap.extractedRcSlots);
     });
@@ -371,6 +378,7 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
 
   const [mode, setMode] = useState<'transient' | 'steady'>('transient');
   const [tAmbC, setTAmbC] = useState<number>(25);
+  const [savedOptions,setSavedOptions]=useState<Partial<ThermalJob['options']>>({});
   const [cycles, setCycles] = useState<number>(1);
   const [enableElectroThermalFeedback, setEnableElectroThermalFeedback] = useState<boolean>(true);
   const [tempLimitsC, setTempLimitsC] = useState<Partial<Record<ThermalSourceId, number>>>({});
@@ -387,6 +395,8 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
   const [pkgModalOpen, setPkgModalOpen] = useState<boolean>(false);
   const [pkgModalTarget, setPkgModalTarget] = useState<ThermalSourceId | 'ALL'>('ALL');
 
+  const [allocation,setAllocation]=useState<import('../../integration/reconciliation').ScopeAllocation>('mapped');
+  const [powerChannel,setPowerChannel]=useState('');
   const [result, setResult] = useState<ThermalResult | null>(null);
   const [solveMs, setSolveMs] = useState<number>(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -414,8 +424,23 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
   const effectiveMode: 'transient' | 'steady' =
     modelKind === 'steady_matrix' ? 'steady' : mode;
 
+  const {run,cancel,busy}=useThermalTask(setErrorMsg);
+  // Never let a failed or changed job publish a previous result.
+  React.useLayoutEffect(()=>{
+    cancel();
+    setResult(null);
+    setCompareResult(null);
+    setAllowablePowerRes(null);
+    setAllowableDurRes(null);
+    setErrorMsg(null);
+  },[activeModel, packageModels, powerBindings, powerModels, stages, effectiveMode,
+    tAmbC, cycles, enableElectroThermalFeedback, tempLimitsC]);
+  React.useLayoutEffect(()=>{cancel();setAllowablePowerRes(null); setAllowableDurRes(null);},[targetLimitC,cancel]);
+
   const handleTopologyChange = (nextTopo: ThermalTopologyId) => {
     if (nextTopo === topology) return;
+    setAllocation('mapped');
+    setSavedOptions({});
     setTopology(nextTopo);
     const nextRc = createDefaultCoupledRcModel(nextTopo);
     const nextSteady = createSteadyMatrixForTopology(nextTopo);
@@ -433,12 +458,8 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
   };
 
   const handleModelKindChange = (nextKind: 'rc_network' | 'step_response' | 'steady_matrix') => {
-    if (nextKind === 'step_response' && topology !== 'full_bridge_4') {
-      setTopology('full_bridge_4');
-      setRcModel(createDefaultCoupledRcModel('full_bridge_4'));
-      setSteadyModel(createSteadyMatrixForTopology('full_bridge_4'));
-      setStages(createDefaultStages(TOPOLOGY_SOURCE_IDS.full_bridge_4, 'pulse_cool'));
-    }
+    if (nextKind==='step_response' && topology!=='full_bridge_4') return;
+    if (nextKind==='step_response' && !stepModel.plateauVerified) setMode('transient');
     setModelKind(nextKind);
     if (nextKind === 'steady_matrix') setMode('steady');
     setResult(null);
@@ -522,6 +543,19 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
     onNotify(`已导入 ${parsed.model.sourceIds.length}×${parsed.model.sourceIds.length} 稳态热阻矩阵。`, 'info');
   };
 
+  // Preserve explicit scales (including cooling). Only derive missing scales
+  // from fixed watts when a reference model is available.
+  const stageScale = (stage: ThermalPowerStage, id: ThermalSourceId) => {
+    const scale = stage.modelScale?.[id];
+    if (scale !== undefined) return scale;
+    const watts = stage.fixedPowerW[id];
+    if (watts === 0) return 0;
+    const reference = powerModels.find(m => m.id === powerBindings[id]);
+    if (!reference || watts === undefined) return undefined;
+    const baseWatts = evaluatePowerAtTemp(reference, tAmbC).powerW;
+    return baseWatts > 0 ? watts / baseWatts : Number.NaN;
+  };
+
   const buildCurrentThermalJob = (jobIdPrefix = 'job'): ThermalJob => {
     const sourceBindings: Record<string, SourcePowerBinding> = {};
     for (const id of sourceIds) {
@@ -529,7 +563,7 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
       const pm = pid ? powerModels.find((m) => m.id === pid) : undefined;
       sourceBindings[id] = {
         sourceId: id,
-        mode: pm ? 'temp_model' : 'fixed',
+        mode: pid ? 'temp_model' : 'fixed',
         powerModel: pm ?? null,
         tempLimitC: tempLimitsC[id] ?? 150,
       };
@@ -539,8 +573,10 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
       model: activeModel,
       packageModels,
       sourceBindings,
-      stages,
+      stages: stages.map(st=>({...st,modelScale:Object.fromEntries(sourceIds.map(id=>
+        [id, powerBindings[id] ? (stageScale(st, id) ?? Number.NaN) : st.modelScale?.[id]]))})),
       options: {
+        ...savedOptions,
         mode: effectiveMode,
         tAmbC,
         cycles: effectiveMode === 'steady' ? 1 : Math.max(1, Math.round(cycles)),
@@ -549,7 +585,8 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
     };
   };
 
-  const handleRunSimulation = () => {
+  const handleRunSimulation = async () => {
+    setResult(null);
     setErrorMsg(null);
     const job = buildCurrentThermalJob('job');
 
@@ -565,7 +602,9 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
     }
 
     const t0 = performance.now();
-    const res = solveThermalJob(job);
+    const reply=await run({kind:'simulate',job});
+    if(reply?.kind!=='simulate') return;
+    const res=reply.data;
     setSolveMs(performance.now() - t0);
     if (!res.valid) {
       const msg = res.errors.join('；') || '求解失败';
@@ -646,6 +685,8 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
         t: ch.t,
         v: ch.v,
       })),
+      allocation,
+      explicitChannelName:allocation==='mapped' ? undefined : powerChannel.trim() || undefined,
       windowStartSec: t0,
       windowEndSec: t1,
       sourceIds,
@@ -656,6 +697,7 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
       return;
     }
 
+    if (extracted.warnings.length) onNotify(extracted.warnings.join(' '),'warn');
     const extractedStage = extracted.stage;
     const adjustedModelScale: Partial<Record<ThermalSourceId, number>> = {
       ...(extractedStage.modelScale || {}),
@@ -666,8 +708,11 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
       if (pm) {
         const baseW = evaluatePowerAtTemp(pm, tAmbC).powerW;
         const measuredW = extractedStage.fixedPowerW[sid] ?? 0;
-        adjustedModelScale[sid] =
-          baseW > 1e-6 ? Math.max(0, Number((measuredW / baseW).toFixed(4))) : 0;
+        if (baseW<=0 && measuredW>0) {
+          onNotify(sid+' 的参考功率为零，无法推导倍率。请先解除绑定。','error');
+          return;
+        }
+        adjustedModelScale[sid] = measuredW>0 ? measuredW/baseW : 0;
       }
     }
     const finalStage: ThermalPowerStage = {
@@ -716,9 +761,17 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
         return;
       }
       const proj = parsed.project;
+      // Imported thermal jobs replace the current transfer pool, never merge
+      // old candidates with an unrelated board using a similar condition.
+      thermalSimHub.beginProject();
       if (proj.savedPowerModels && proj.savedPowerModels.length > 0) {
         thermalSimHub.pushPowerModelsBatch(proj.savedPowerModels);
       }
+      setAllocation('mapped');
+      // Refresh other model types too, to avoid retaining the previous topology.
+      setRcModel(createDefaultCoupledRcModel(proj.model.topology));
+      setSteadyModel(createSteadyMatrixForTopology(proj.model.topology));
+      setStepModel(createReference4MosMatrixModel('step_response') as StepResponseThermalModel);
       setTopology(proj.model.topology);
       setModelKind(proj.model.kind);
       if (proj.model.kind === 'rc_network') setRcModel(proj.model);
@@ -726,6 +779,7 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
       else setStepModel(proj.model);
       setPackageModels(proj.packageModels || {});
       setStages(proj.stages);
+      setSavedOptions(proj.options);
       setMode(proj.options.mode);
       setTAmbC(proj.options.tAmbC);
       setCycles(proj.options.cycles);
@@ -753,46 +807,65 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
     }
   };
 
-  const handleRunCandidateComparison = () => {
+  const handleRunCandidateComparison = async () => {
     if (powerModels.length === 0) {
       onNotify('请先从 MOS 选型台点击「多管送热对比」或从损耗页推送至少 1 个 P(T) 模型。', 'warn');
       return;
     }
+    setCompareResult(null);
     const baseJob = buildCurrentThermalJob('cmp');
-    const items = powerModels.map((m) => ({
+    const reference = powerModels.find(m=>m.id===powerBindings[sourceIds[0]]);
+    const sameCondition = (m: PowerTempModel) =>
+      m.sourceKind === reference?.sourceKind && m.tempDomain === reference.tempDomain &&
+      (m.conditionKey ?? m.conditionLabel) === (reference.conditionKey ?? reference.conditionLabel);
+    if (!reference || !(reference.conditionKey ?? reference.conditionLabel)) {
+      onNotify('请为首管绑定带有工况标识的参考功率曲线。','warn');
+      return;
+    }
+    if (sourceIds.some(id => powerBindings[id] !== reference.id)) {
+      onNotify('整板换管比较要求各位置使用同一参考 P(T)，请先统一绑定并核对各位置倍率。', 'warn');
+      return;
+    }
+    const items = powerModels.filter(sameCondition).map((m) => ({
       id: m.id,
       label: m.name,
       devicePartNumber: m.devicePartNumber,
       powerModel: m,
     }));
-    const cmp = runCandidateThermalComparison(baseJob, items);
+    const reply=await run({kind:'compare',job:baseJob,items});
+    if(reply?.kind!=='compare') return;
+    const cmp=reply.data;
     setCompareResult(cmp);
     setShowAdvancedTools(true);
     setAdvancedTab('compare');
-    if (cmp.valid && cmp.rows.length > 0) {
-      const best = cmp.rows[0];
+    const best = cmp.rows.find(r=>r.candidateId===cmp.bestCandidateId);
+    if (best) {
       const peakT = best.tJPeakC ?? best.tPadPeakC;
       onNotify(
         `已完成 ${cmp.rows.length} 颗候选 MOS 同板热对比 · 最优：${best.devicePartNumber || best.label}（峰值 ${peakT.toFixed(1)} °C）。`,
         'info',
       );
     } else {
-      onNotify('多管热对比未能得到有效结果，请检查任务剖面与模型配置。', 'warn');
+      onNotify(cmp.warnings[0] || '没有满足温度限制且收敛的候选管。', 'warn');
     }
   };
 
-  const handleLookupAllowablePower = () => {
+  const handleLookupAllowablePower = async () => {
     const job = buildCurrentThermalJob('allow_p');
-    const res = lookupAllowablePowerScale(job, targetLimitC);
+    const reply=await run({kind:'power',job,limit:targetLimitC});
+    if(reply?.kind!=='power') return;
+    const res=reply.data;
     setAllowablePowerRes(res);
     setShowAdvancedTools(true);
     setAdvancedTab('allowable');
     onNotify(res.note, res.valid ? 'info' : 'warn');
   };
 
-  const handleLookupAllowableDuration = () => {
+  const handleLookupAllowableDuration = async () => {
     const job = buildCurrentThermalJob('allow_t');
-    const res = lookupAllowablePulseDuration(job, targetLimitC);
+    const reply=await run({kind:'duration',job,limit:targetLimitC});
+    if(reply?.kind!=='duration') return;
+    const res=reply.data;
     setAllowableDurRes(res);
     setShowAdvancedTools(true);
     setAdvancedTab('allowable');
@@ -875,7 +948,7 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
             className="bg-panel border border-line rounded-xs px-2 py-1 text-[11px] font-mono text-fg"
           >
             <option value="rc_network">物理耦合 RC 网络（含热阻页导入）</option>
-            <option value="step_response">瞬态阶跃响应矩阵 Zθ(t)</option>
+            <option disabled={topology!=='full_bridge_4'} value="step_response">瞬态阶跃响应矩阵 Zθ(t)</option>
             <option value="steady_matrix">稳态热阻矩阵 Rθ (K/W)</option>
           </select>
 
@@ -885,7 +958,7 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
               type="number"
               step="1"
               value={tAmbC}
-              onChange={(e) => setTAmbC(parseFloat(e.target.value) || 25)}
+              onChange={(e) => setTAmbC(Number.isFinite(e.target.valueAsNumber) ? e.target.valueAsNumber : 25)}
               className="w-14 bg-panel border border-line rounded-xs px-1.5 py-0.5 text-fg text-center"
             />
             <span className="text-fg-muted">°C</span>
@@ -906,7 +979,7 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => setMode('steady')}
+              disabled={modelKind==='step_response' && !stepModel.plateauVerified} onClick={() => setMode('steady')}
               className={`px-2 py-0.5 rounded-xs cursor-pointer ${
                 effectiveMode === 'steady'
                   ? 'bg-cyan-600 text-slate-950 font-semibold'
@@ -1022,17 +1095,17 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
 
           <button
             type="button"
-            onClick={handleRunSimulation}
+            onClick={busy ? cancel : handleRunSimulation}
             className="wvp-btn-primary inline-flex items-center gap-1.5 px-3 py-1 rounded-xs text-[11px] font-semibold cursor-pointer"
           >
             <Play className="w-3.5 h-3.5" />
-            <span>运行仿真</span>
+            <span>{busy?'停止计算':'运行仿真'}</span>
           </button>
 
           <button
             type="button"
             onClick={handlePushToScope}
-            disabled={!result}
+            disabled={!result || busy}
             className="inline-flex items-center gap-1 px-2.5 py-1 bg-emerald-950/60 hover:bg-emerald-900/70 disabled:opacity-40 border border-emerald-600/60 text-emerald-200 rounded-xs text-[11px] cursor-pointer disabled:cursor-not-allowed"
           >
             <ArrowUpRight className="w-3.5 h-3.5" />
@@ -1150,7 +1223,7 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
                     {rcModel.couplingBranches.map((edge, idx) => (
                       <div key={`${edge.from}-${edge.to}-${idx}`} className="flex items-center justify-between gap-1 bg-well border border-line/70 rounded-xs px-2 py-1">
                         <span className="text-fg-secondary whitespace-nowrap">
-                          {edge.from} ↔ {edge.to}
+                          {edge.from} ↔ {edge.to} {edge.midpointCapacity && ' · '+edge.midpointCapacity.toPrecision(3)+' J/K'}
                         </span>
                         <input
                           type="number"
@@ -1260,12 +1333,15 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
               <button
                 type="button"
                 onClick={() =>
-                  setStepModel(createReference4MosMatrixModel('step_response') as StepResponseThermalModel)
+                  {setMode('transient');setStepModel(createReference4MosMatrixModel('step_response') as StepResponseThermalModel);}
                 }
                 className="px-2 py-0.5 bg-elevated hover:bg-hover border border-line text-cyan-300 rounded-xs cursor-pointer"
               >
                 重置标准 4管 Zθ(t)
               </button>
+              <BoardImport key={stepModel.id} model={stepModel}
+                load={(m,w)=>{setStepModel(m);setMode('transient');onNotify(w.join(' ')||'焊盘曲线已加载。',w.length?'warn':'info');}}
+                apply={m=>{setRcModel(m);setModelKind('rc_network');setMode('transient');}}/>
             </div>
           )}
         </div>
@@ -1278,6 +1354,21 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
         </div>
       )}
 
+      {getActiveScopeTab && <div className="flex flex-wrap gap-2 items-center text-xs">
+        <span>示波器选区分配</span>
+        <select className="bg-panel" value={allocation} onChange={e=>setAllocation(e.target.value as typeof allocation)}>
+          <option value="mapped">按位号逐管匹配（需全通道）</option>
+          <option value="split">整桥总功率等分</option>
+          <option value="replicate">单管复制到全部（总能量 ×{sourceIds.length}）</option>
+          {sourceIds.map(id=><option key={id} value={id}>仅 {id} 发热，其余为零</option>)}
+        </select>
+        {allocation!=='mapped' && <input className="bg-panel px-2" value={powerChannel} onChange={e=>setPowerChannel(e.target.value)} placeholder="多路时填完整功率通道名"/>}
+        <span>取公共时间窗。已绑定 P(T) 时按环境温度折算倍率，闭环后能量会变化。</span>
+      </div>}
+      <details className="text-[10px] text-fg-muted">
+        <summary className="cursor-pointer">物理 RC 瞬态 · TherMOS 模态积分 / 零热容时隐式欧拉 · MIT 许可</summary>
+        <pre className="whitespace-pre-wrap">{thermalLicense}</pre>
+      </details>
       {/* Main 2-Column Layout */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-2.5 items-start">
         {/* Left Column: Heat Sources, Power Models & 4-Stage Package RC */}
@@ -1540,14 +1631,15 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
                       </td>
                       {sourceIds.map((id) => {
                         const isBound = Boolean(powerBindings[id]);
-                        const cellVal = isBound ? (st.modelScale?.[id] ?? 1) : (st.fixedPowerW[id] ?? 0);
+                        const cellVal = isBound ? stageScale(st, id) : st.fixedPowerW[id];
                         return (
                           <td key={id} className="px-1 py-1 text-right">
                             <input
                               type="number"
                               step="any"
                               min="0"
-                              value={cellVal}
+                              placeholder="必填"
+                              value={Number.isFinite(cellVal) ? cellVal : ''}
                               onChange={(e) => {
                                 const v = parseFloat(e.target.value);
                                 const safeV = Number.isFinite(v) && v >= 0 ? v : 0;
@@ -1563,6 +1655,7 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
                                     return {
                                       ...row,
                                       fixedPowerW: { ...row.fixedPowerW, [id]: safeV },
+                                      modelScale: { ...row.modelScale, [id]: safeV===0 ? 0 : undefined },
                                     };
                                   }),
                                 );
@@ -1778,7 +1871,7 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
                     className="inline-flex items-center gap-1 px-2.5 py-1 bg-indigo-950/70 hover:bg-indigo-900/70 border border-indigo-400/60 text-indigo-200 rounded-xs text-[11px] font-medium cursor-pointer"
                   >
                     <Play className="w-3 h-3" />
-                    <span>一键同板对比全部 P(T) 候选</span>
+                    <span>同工况 P(T) 对比</span>
                   </button>
                 )}
               </div>
@@ -1786,7 +1879,7 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
               {advancedTab === 'compare' && (
                 <div className="space-y-2">
                   <p className="text-[10.5px] font-mono text-fg-muted">
-                    固定当前 PCB 热网络（{activeModel.name}）、4阶封装 RC（{configuredPkgCount}/{sourceIds.length}）、Tamb={tAmbC}°C 与任务剖面，对所有候选 P(T) 模型逐一执行电热闭环仿真并按最热点温度排名。
+                    固定当前 PCB 热网络（{activeModel.name}）、4阶封装 RC（{configuredPkgCount}/{sourceIds.length}）、Tamb={tAmbC}°C 与任务剖面，按首管参考曲线的来源、温度域和工况筛选。请确认各管封装匹配、倍率及关断段；全部按最劣单管是假设工况。
                   </p>
                   {compareResult && compareResult.rows.length > 0 ? (
                     <div className="overflow-x-auto border border-line rounded-xs">
@@ -1810,10 +1903,10 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
                               className={row.rank === 1 && row.valid ? 'bg-emerald-950/20' : ''}
                             >
                               <td className="px-2 py-1 font-semibold text-fg-secondary">
-                                {row.rank === 1 && row.valid ? '★ 1' : row.rank}
+                                {!row.valid ? '—' : row.candidateId===compareResult.bestCandidateId ? '★ 1' : row.rank}
                               </td>
                               <td className="px-2 py-1 text-fg font-semibold">
-                                {row.devicePartNumber || row.label}
+                                {row.devicePartNumber || row.label} {row.error && <span className="text-rose-400">{row.error}</span>}
                                 {row.thermalRunawayDetected && (
                                   <span className="ml-1.5 text-[9.5px] text-rose-400">[热失控]</span>
                                 )}
@@ -1853,7 +1946,7 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
                     </div>
                   ) : (
                     <div className="text-[10.5px] font-mono text-fg-muted bg-panel border border-line rounded-xs p-2.5">
-                      点击右上角「一键同板对比全部 P(T) 候选」开始对比（可在 MOS 选型台勾选多管后点击「多管送热对比」一键送入）。
+                      点击右上角「同工况 P(T) 对比」开始对比（可在 MOS 选型台勾选多管后点击「多管送热对比」一键送入）。
                     </div>
                   )}
                 </div>
@@ -1903,8 +1996,8 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
                         <div className="text-amber-300 font-semibold">
                           许用脉冲时长反查：
                           {allowableDurRes.valid
-                            ? allowableDurRes.neverReachesLimit
-                              ? '连续安全 (>600s)'
+                            ? allowableDurRes.windowLimited
+                              ? `仅验证到 ${allowableDurRes.maxDurationSec}s，未确定上限`
                               : `${allowableDurRes.maxDurationSec.toFixed(3)} s`
                             : '不可用'}
                         </div>

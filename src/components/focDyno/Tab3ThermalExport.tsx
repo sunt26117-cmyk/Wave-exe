@@ -11,10 +11,8 @@ import {
   computeDynoHandoffFingerprint,
 } from '../../modules/focDyno/scopeBridge';
 import { FocMissionStage, FocMosParams, getFocMosRdsFactorAtTj } from '../../modules/focThermal';
-import {
-  buildOperatingPointSnapshotFromDyno,
-  thermalSimHub,
-} from '../../modules/thermalSimulation';
+import { buildOperatingPointSnapshotFromDyno } from '../../integration/dynoToMosBridge';
+import { thermalSimHub } from '../../integration/hub';
 import { TabState } from '../../types/models';
 import { MultiChannelWaveChart } from './Charts';
 import { SmoothNumberInput } from './SmoothNumberInput';
@@ -253,6 +251,7 @@ export const Tab3ThermalExport: React.FC<Tab3Props> = ({
       feHz: synth.summary.feHz,
       modulationMode: synth.summary.modulationMode,
       modDepthM: synth.summary.mCmd,
+      normalizedDepth: synth.summary.mNormCmd,
       phiCmdDeg: synth.summary.phiCmdDeg,
       fswKhz: solverParams.fSwKhz,
       tDeadNs: solverParams.tDeadNs,

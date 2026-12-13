@@ -194,6 +194,11 @@ export function normalizeOperatingConfig(raw: unknown): OperatingConfig {
   const rgTol = num(r.rgTolPct, 5);
 
   return {
+    dynoModulation: (() => {
+      const m=r.dynoModulation as OperatingConfig['dynoModulation'];
+      return m && Number.isFinite(m.normalizedDepth) && Number.isFinite(m.phaseOffsetDeg) &&
+        (m.mode==='SVPWM'||m.mode==='DPWM1') ? m : undefined;
+    })(),
     topology: (r.topology as OperatingConfig['topology']) || DEFAULT_CONFIG.topology,
     bridgeSide: (r.bridgeSide as OperatingConfig['bridgeSide']) || DEFAULT_CONFIG.bridgeSide,
     fswKhz: num(r.fswKhz, DEFAULT_CONFIG.fswKhz),

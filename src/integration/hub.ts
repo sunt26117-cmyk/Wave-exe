@@ -12,9 +12,10 @@ import type {
   ExtractedRcSlotPayload,
   MeasuredLossSnapshot,
   PowerTempModel,
-} from '../../contracts/thermalContracts';
+} from '../contracts/thermalContracts';
 
 export interface ThermalSimHubSnapshot {
+  projectRevision: number;
   revision: number;
   powerModels: PowerTempModel[];
   extractedRcSlots: ExtractedRcSlotPayload[];
@@ -24,7 +25,8 @@ export interface ThermalSimHubSnapshot {
 
 type HubListener = (snap: ThermalSimHubSnapshot) => void;
 
-class ThermalSimSnapshotHub {
+export class ThermalSimSnapshotHub {
+  private projectRevision = 0;
   private revision = 0;
   private powerModels: PowerTempModel[] = [];
   private extractedRcSlots: ExtractedRcSlotPayload[] = [];
@@ -33,13 +35,14 @@ class ThermalSimSnapshotHub {
   private listeners = new Set<HubListener>();
 
   public getSnapshot(): ThermalSimHubSnapshot {
-    return {
+    return structuredClone({
+      projectRevision: this.projectRevision,
       revision: this.revision,
       powerModels: this.powerModels,
       extractedRcSlots: this.extractedRcSlots,
       latestDynoOperatingPoint: this.latestDynoOperatingPoint,
       latestMeasuredLoss: this.latestMeasuredLoss,
-    };
+    });
   }
 
   public subscribe(listener: HubListener): () => void {
@@ -51,10 +54,10 @@ class ThermalSimSnapshotHub {
 
   private emit(): void {
     this.revision += 1;
-    const snap = this.getSnapshot();
+
     for (const fn of this.listeners) {
       try {
-        fn(snap);
+        fn(this.getSnapshot());
       } catch {
         // isolate listener errors
       }
@@ -63,9 +66,9 @@ class ThermalSimSnapshotHub {
 
   public pushPowerModel(model: PowerTempModel): PowerTempModel {
     const cloned: PowerTempModel = {
-      ...model,
+      ...structuredClone(model),
       points: model.points.map((p) => ({ ...p })),
-      revision: (model.revision || 0) + 1,
+      revision: Math.max(model.revision || 0, this.powerModels.find(x=>x.id===model.id)?.revision ?? 0) + 1,
     };
     const idx = this.powerModels.findIndex((m) => m.id === cloned.id);
     if (idx >= 0) {
@@ -77,7 +80,7 @@ class ThermalSimSnapshotHub {
       this.powerModels = [cloned, ...this.powerModels].slice(0, 30);
     }
     this.emit();
-    return cloned;
+    return structuredClone(cloned);
   }
 
   public pushPowerModelsBatch(models: PowerTempModel[]): PowerTempModel[] {
@@ -85,9 +88,9 @@ class ThermalSimSnapshotHub {
     for (let i = models.length - 1; i >= 0; i--) {
       const m = models[i];
       const cloned: PowerTempModel = {
-        ...m,
+        ...structuredClone(m),
         points: m.points.map((p) => ({ ...p })),
-        revision: (m.revision || 0) + 1,
+        revision: Math.max(m.revision || 0, this.powerModels.find(x=>x.id===m.id)?.revision ?? 0) + 1,
       };
       const idx = this.powerModels.findIndex((x) => x.id === cloned.id);
       if (idx >= 0) {
@@ -98,15 +101,15 @@ class ThermalSimSnapshotHub {
       pushed.unshift(cloned);
     }
     this.emit();
-    return pushed;
+    return structuredClone(pushed);
   }
 
   public pushExtractedRcSlot(slot: ExtractedRcSlotPayload): ExtractedRcSlotPayload {
     const cloned: ExtractedRcSlotPayload = {
-      ...slot,
+      ...structuredClone(slot),
       cauerStages: slot.cauerStages.map((s) => ({ ...s })),
       fosterStages: slot.fosterStages.map((s) => ({ ...s })),
-      revision: (slot.revision || 0) + 1,
+      revision: Math.max(slot.revision || 0, this.extractedRcSlots.find(x=>x.id===slot.id)?.revision ?? 0) + 1,
     };
     const idx = this.extractedRcSlots.findIndex((s) => s.id === cloned.id);
     if (idx >= 0) {
@@ -118,13 +121,13 @@ class ThermalSimSnapshotHub {
       this.extractedRcSlots = [cloned, ...this.extractedRcSlots].slice(0, 24);
     }
     this.emit();
-    return cloned;
+    return structuredClone(cloned);
   }
 
   public pushDynoOperatingPoint(snapshot: DynoOperatingPointSnapshot): DynoOperatingPointSnapshot {
     const nextRev = (this.latestDynoOperatingPoint?.revision ?? 0) + 1;
     const cloned: DynoOperatingPointSnapshot = {
-      ...snapshot,
+      ...structuredClone(snapshot),
       revision: nextRev,
       warnings: [...snapshot.warnings],
       stallPhaseCurrentsA: snapshot.stallPhaseCurrentsA
@@ -133,18 +136,18 @@ class ThermalSimSnapshotHub {
     };
     this.latestDynoOperatingPoint = cloned;
     this.emit();
-    return cloned;
+    return structuredClone(cloned);
   }
 
   public pushMeasuredLoss(snapshot: MeasuredLossSnapshot): MeasuredLossSnapshot {
     const nextRev = (this.latestMeasuredLoss?.revision ?? 0) + 1;
     const cloned: MeasuredLossSnapshot = {
-      ...snapshot,
+      ...structuredClone(snapshot),
       revision: nextRev,
     };
     this.latestMeasuredLoss = cloned;
     this.emit();
-    return cloned;
+    return structuredClone(cloned);
   }
 
   public removePowerModel(id: string): void {
@@ -157,7 +160,9 @@ class ThermalSimSnapshotHub {
     this.emit();
   }
 
-  public clearForTests(): void {
+  public clearForTests(): void {this.beginProject();}
+  public beginProject(): void {
+    this.projectRevision++;
     this.powerModels = [];
     this.extractedRcSlots = [];
     this.latestDynoOperatingPoint = null;

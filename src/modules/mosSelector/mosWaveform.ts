@@ -1,3 +1,4 @@
+import {localDutyPct} from '../../shared/modulation';
 import type { EvalChannel, MosfetDevice, OperatingConfig } from './types';
 import { evaluateDevice } from './wccaEngine';
 import { simulate, type WaveInput } from './waveform/engine';
@@ -22,7 +23,7 @@ function localConfig(model: MosfetDevice, cfg: OperatingConfig, { channel, angle
     const scale = angleDeg === 180 ? 0 : Math.SQRT2 * Math.sin(angleDeg * Math.PI / 180);
     const i = cfg.iload;
     return { ...cfg, topology: 'HALF_BRIDGE_SYNC', singleSwitchLoadType:'INDUCTIVE', bridgeSide: 'HIGH_SIDE',
-      dutyPct: fixed(50), iload: { ...i, min: scale*i.min, typ: scale*i.typ, max: scale*i.max } };
+      dutyPct: fixed(cfg.dynoModulation ? localDutyPct(cfg.dynoModulation,angleDeg) : 50), iload: { ...i, min: scale*i.min, typ: scale*i.typ, max: scale*i.max } };
   }
   // LS corners reverse command duty. Pin the HS commutation reference to that exact point.
   if (cfg.topology === 'HALF_BRIDGE_SYNC' && cfg.bridgeSide === 'LOW_SIDE') {

@@ -6,6 +6,8 @@ import {defineConfig} from 'vite';
 export default defineConfig(() => {
   return {
     plugins: [react(), tailwindcss()],
+    // Offline HTML inlines every chunk. Avoid waiting for preload events from removed links.
+    build: { modulePreload: false, cssCodeSplit: false },
     resolve: {
       alias: {
         '@': path.resolve(import.meta.dirname, '.'),

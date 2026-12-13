@@ -29,20 +29,6 @@ export {
   createDefaultCoupledRcModel,
   createReference4MosMatrixModel,
 } from './core/solver';
-export { buildThermalResultScopeTab } from './core/waveAdapter';
-export { buildPowerTempModelFromMosWcca, DEFAULT_WCCA_TEMP_GRID_C } from './mosWccaBridge';
-export {
-  buildOperatingPointSnapshotFromDyno,
-  previewDynoOperatingPointForMosConfig,
-  type DynoOperatingPointInput,
-  type MosConfigPreviewDiffRow,
-  type DynoToMosPreviewResult,
-} from './core/dynoToMosBridge';
-export {
-  reconcileMeasuredLossWithWcca,
-  extractMissionStageFromScopeChannels,
-  type ScopePowerChannelLike,
-} from './core/reconciliation';
 export {
   runCandidateThermalComparison,
   lookupAllowablePowerScale,
@@ -50,4 +36,3 @@ export {
   serializeThermalProject,
   parseThermalProject,
 } from './core/advancedAnalysis';
-export { thermalSimHub, type ThermalSimHubSnapshot } from './hub';

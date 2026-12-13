@@ -22,7 +22,7 @@ import {
   solveThermalJob,
   thermalSimHub,
   type ThermalJob,
-} from '../index';
+} from '../../../integration';
 import { DEFAULT_CONFIG, DEFAULT_DEVICES } from '../../mosSelector/presets';
 import { evaluateDevice } from '../../mosSelector/wccaEngine';
 import { parseImportedMosJson } from '../../mosSelector/jsonImport';
@@ -155,7 +155,7 @@ describe('Phase 2: Loss Reconciliation against MOS Selector WCCA Envelope', () =
         pSwTotalW: wcca.typ.parts.pSw + wcca.typ.parts.pRr + wcca.typ.parts.pOss,
         pFreewheelW: wcca.typ.parts.pDead,
         vdsPeakV: dev.meta.vds_max_V * 0.65,
-        eonIncludesQrr: true,
+        eonIncludesQrr: true, eonIncludesEoss: true,
       },
       dev,
       cfg,
@@ -224,6 +224,8 @@ describe('Phase 2: Oscilloscope Power-Window Extraction (Joule Conservation)', (
       channels: [
         { name: 'P_Q1', unit: 'W', t, v: pQ1 },
         { name: 'P_Q2', unit: 'W', t, v: pQ2 },
+        { name: 'P_Q3', unit: 'W', t, v: new Float32Array(N) },
+        { name: 'P_Q4', unit: 'W', t, v: new Float32Array(N) },
       ],
       windowStartSec: 2,
       windowEndSec: 6,
@@ -244,6 +246,7 @@ describe('Phase 2: Oscilloscope Power-Window Extraction (Joule Conservation)', (
     const t = new Float64Array([0, 1, 2, 3, 4]);
     const p = new Float32Array([10, 10, 10, 10, 10]);
     const res = extractMissionStageFromScopeChannels({
+      allocation: 'replicate',
       channels: [{ name: 'P_mos', unit: 'W', t, v: p }],
       windowStartSec: 1,
       windowEndSec: 3,
@@ -334,8 +337,16 @@ describe('Phase 2: Identical-PCB Multi-Candidate Thermal Comparison', () => {
       .filter((r) => r.ok && r.model)
       .map((r) => ({ id: r.model!.id, label: r.model!.name, devicePartNumber: r.model!.devicePartNumber, powerModel: r.model! }));
     assert.ok(realModels.length >= 2);
-    const realCmp = runCandidateThermalComparison(baseJob, realModels);
+    const mismatched = runCandidateThermalComparison(baseJob, realModels);
+    assert.equal(mismatched.bestCandidateId, null);
+    assert.ok(mismatched.rows.every(r=>r.error?.includes('封装不匹配')));
+    const tdson = DEFAULT_PACKAGE_RC_PRESETS.find(p=>p.packageName==='TDSON-8')!;
+    const realCmp = runCandidateThermalComparison({
+      ...baseJob,packageModels:Object.fromEntries(pcb.sourceIds.map(id=>[id,tdson])),
+    }, realModels);
     assert.equal(realCmp.valid, true);
+    assert.ok(realCmp.rows.some(r=>r.error?.includes('封装不匹配')));
+    assert.ok(realCmp.rows.some(r=>r.valid && r.tJPeakC!==null));
     assert.equal(realCmp.rows.length, realModels.length);
   });
 });
@@ -581,7 +592,7 @@ describe('MOS Selector Multi-Element JSON Import (Concatenated / Multi-Fence / A
 describe('Architecture Isolation & Hub Integrity (Zero-DOM Core)', () => {
   it('thermalSimulation/core/ contains ZERO DOM, React, or localStorage dependencies', () => {
     const coreDir = path.resolve(process.cwd(), 'src/modules/thermalSimulation/core');
-    const files = fs.readdirSync(coreDir).filter((f) => f.endsWith('.ts'));
+    const files = fs.readdirSync(coreDir,{recursive:true,encoding:'utf8'}).filter(f=>f.endsWith('.ts'));
     assert.ok(files.length >= 9, `Expected >= 9 pure core files, found ${files.length}`);
 
     const forbidden = [
@@ -590,6 +601,7 @@ describe('Architecture Isolation & Hub Integrity (Zero-DOM Core)', () => {
       /\blocalStorage\b/,
       /from\s+['"]react['"]/,
       /from\s+['"]react-dom/,
+      /from\s+['"][^'"]*(?:integration|mosSelector|focDyno|types\/models)/,
     ];
     for (const file of files) {
       const rawContent = fs.readFileSync(path.join(coreDir, file), 'utf-8');

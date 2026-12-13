@@ -10,8 +10,8 @@
  * - Tamb_C (reference ambient line)
  */
 
-import type { SamplingMetadata, TabState, WaveformChannel } from '../../../types/models';
-import type { ThermalResult } from '../../../contracts/thermalContracts';
+import type { SamplingMetadata, TabState, WaveformChannel } from '../types/models';
+import type { ThermalResult } from '../contracts/thermalContracts';
 
 const TRACE_COLORS = [
   '#38bdf8', // sky

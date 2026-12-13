@@ -45,7 +45,7 @@ import {
   serializeThermalProject,
   solveThermalJob,
   thermalSimHub,
-} from '../index';
+} from '../../../integration';
 import { parseImportedMosJson } from '../../mosSelector/jsonImport';
 import { DEFAULT_CONFIG } from '../../mosSelector/presets';
 import { evaluateDevice } from '../../mosSelector/wccaEngine';
@@ -268,7 +268,7 @@ describe('E2E Scenario 2: 48V 6-MOS FOC DynoLab -> MOS Selector -> Batch Same-PC
       },
     };
 
-    const cmp = runCandidateThermalComparison(
+    const hot = runCandidateThermalComparison(
       baseJob,
       ptModels.map((m) => ({
         id: m.id,
@@ -277,6 +277,13 @@ describe('E2E Scenario 2: 48V 6-MOS FOC DynoLab -> MOS Selector -> Batch Same-PC
         powerModel: m,
       })),
     );
+    assert.equal(hot.bestCandidateId,null,'No recommendation when all devices exceed 150 C');
+    assert.ok(hot.rows.every(r=>!r.valid));
+    assert.ok(hot.rows.some(r=>r.thermalRunawayDetected));
+    // Compare at a lower heating level where all three devices remain below the limit.
+    const mild=structuredClone(baseJob);
+    mild.stages[0].modelScale=Object.fromEntries(pcb6.sourceIds.map(id=>[id,0.25]));
+    const cmp=runCandidateThermalComparison(mild,ptModels.map(m=>({id:m.id,label:m.name, powerModel:m})));
     assert.equal(cmp.valid, true);
     assert.equal(cmp.rows.length, 3);
     // Best (coolest) must be lowest Rds(on) IAUT300N08S5N012, worst must be IAUT165N08S5N029
@@ -467,13 +474,13 @@ describe('E2E Scenario 4: Compact Scope Channel Extraction, WCCA Reconciliation,
         pSwTotalW: wccaRef.typ.parts.pSw + wccaRef.typ.parts.pRr + wccaRef.typ.parts.pOss,
         pFreewheelW: wccaRef.typ.parts.pDead,
         vdsPeakV: 35.5, // > 0.8 * 40V = 32V!
-        eonIncludesQrr: true,
+        eonIncludesQrr: true, eonIncludesEoss: true,
       },
       dev,
       cfg,
     );
     assert.equal(recon.valid, true);
-    assert.equal(recon.overallStatus, 'within_envelope');
+    assert.equal(recon.overallStatus, 'above_max', 'Overvoltage overrides the loss envelope');
     assert.equal(recon.vdsPeakOverDerating, true);
     assert.ok(recon.qrrDoubleCountGuardNote.includes('Qrr'));
     const swRow = recon.rows.find((r) => r.key === 'pSw')!;
