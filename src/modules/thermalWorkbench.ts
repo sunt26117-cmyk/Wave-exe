@@ -1514,6 +1514,12 @@ export class ThermalWorkbenchController {
       });
     }
 
+    const audit = document.getElementById('thermMosAudit');
+    if (audit) {
+      audit.textContent = tab.mosLossAudit ?? '';
+      audit.hidden = !tab.mosLossAudit;
+    }
+
     // Resolve global channel map: remap valid mapping to active step on same tab; otherwise restore saved or auto-match
     if (sameTab) {
       const validIds = new Set(chs.map((c) => c.id));
@@ -1573,7 +1579,8 @@ export class ThermalWorkbenchController {
           };
         }
       }
-      if (this.globalChannelMap.topology === 'low_side') {
+      if (this.globalChannelMap.topology === 'low_side' ||
+          (this.globalChannelMap.topology === 'half_bridge' && tab.mosSide === 'LOW_SIDE')) {
         this.tabInspectSide = { loss: 'low', soa: 'low', dpt: 'low' };
       } else {
         this.tabInspectSide = { loss: 'high', soa: 'high', dpt: 'high' };
@@ -10063,6 +10070,20 @@ export class ThermalWorkbenchController {
     }
   }
 
+  private singleLegPowerReadout(snap: UnifiedThermalSnapshot, fmtW: (w: number) => string) {
+    const modelPower = (side: typeof snap.highSide) => {
+      const watts = side?.loss.pModelPlossTotalW;
+      return side?.pLossDirectChannelId?.match(/^mos_(?:(?:min|typ|max)_)?p_heat_(?:hs|ls)$/)
+        && watts != null && Number.isFinite(watts) ? watts : null;
+    };
+    const heatH = modelPower(snap.highSide), heatL = modelPower(snap.lowSide);
+    const heatSum = (!snap.highSide || heatH !== null) && (!snap.lowSide || heatL !== null)
+      ? (heatH ?? 0) + (heatL ?? 0) : null;
+    const readout = (port: number, heat: number | null) => heat === null
+      ? fmtW(port) : `发热 ${fmtW(heat)} · 端口 ${fmtW(port)}`;
+    return { heatH, heatL, heatSum, readout };
+  }
+
   private syncSingleLegDisplayFromCachedSnapshot(): void {
     const snap = this.lastUnifiedSnapshot;
     if (!snap || !snap.valid) return;
@@ -10079,12 +10100,13 @@ export class ThermalWorkbenchController {
     };
     const multi = this.lastMultiTempResult;
     const fmtW = (w: number) => (Number.isFinite(w) ? `${w.toFixed(3)} W` : '--');
-    setText('slKpiTotalW', fmtW(snap.combined.pTotalW));
+    const { heatH, heatL, heatSum, readout } = this.singleLegPowerReadout(snap, fmtW);
+    setText('slKpiTotalW', readout(snap.combined.pTotalW, heatSum));
     setText('slKpiBasisSub', snap.averagingBasisLabel);
 
     if (snap.highSide) {
       const hl = snap.highSide.loss;
-      setText('slKpiHsW', fmtW(hl.pTotalW));
+      setText('slKpiHsW', readout(hl.pTotalW, heatH));
       setText(
         'slKpiHsSub',
         hl.isPassiveBodyDiode
@@ -10097,7 +10119,7 @@ export class ThermalWorkbenchController {
     }
     if (snap.lowSide) {
       const ll = snap.lowSide.loss;
-      setText('slKpiLsW', fmtW(ll.pTotalW));
+      setText('slKpiLsW', readout(ll.pTotalW, heatL));
       setText(
         'slKpiLsSub',
         ll.isPassiveBodyDiode
@@ -10375,12 +10397,13 @@ export class ThermalWorkbenchController {
 
     const multi = this.lastMultiTempResult;
     const fmtW = (w: number) => (Number.isFinite(w) ? `${w.toFixed(3)} W` : '--');
-    setText('slKpiTotalW', fmtW(snap.combined.pTotalW));
+    const { heatH, heatL, heatSum, readout } = this.singleLegPowerReadout(snap, fmtW);
+    setText('slKpiTotalW', readout(snap.combined.pTotalW, heatSum));
     setText('slKpiBasisSub', snap.averagingBasisLabel);
 
     if (snap.highSide) {
       const hl = snap.highSide.loss;
-      setText('slKpiHsW', fmtW(hl.pTotalW));
+      setText('slKpiHsW', readout(hl.pTotalW, heatH));
       setText(
         'slKpiHsSub',
         hl.isPassiveBodyDiode
@@ -10393,7 +10416,7 @@ export class ThermalWorkbenchController {
     }
     if (snap.lowSide) {
       const ll = snap.lowSide.loss;
-      setText('slKpiLsW', fmtW(ll.pTotalW));
+      setText('slKpiLsW', readout(ll.pTotalW, heatL));
       setText(
         'slKpiLsSub',
         ll.isPassiveBodyDiode

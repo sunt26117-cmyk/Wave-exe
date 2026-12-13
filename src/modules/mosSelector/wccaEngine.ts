@@ -521,6 +521,7 @@ interface UnifiedTiming {
   kOss: number;
   topoFormula: string;
   topoSubst: string;
+  commutation?: { conductionNs: number; diodeNs: number; dropV: number };
 }
 
 /**
@@ -922,7 +923,7 @@ function evaluateOperatingPoint(
     gd.vgsTooLow
       ? NaN
       : bypassA * bypassA * rdsOhm;
-  const pCond = iPerMosLoad >= 0 ? timing.iRms * timing.iRms * rdsOhm : 0;
+  let pCond = iPerMosLoad >= 0 ? timing.iRms * timing.iRms * rdsOhm : 0;
 
   // 1) 电荷量与栅极延时 (td_on, td_off)
   const vRatio = Math.sqrt(Math.max(0.05, vbus / p.testCondDyn.vds_V));
@@ -1190,10 +1191,32 @@ function evaluateOperatingPoint(
   // 4) 死区体二极管损耗
   const vsd25 = (isMax ? p.vsd.max : isMin ? p.vsd.min : p.vsd.typ) ?? 0.9;
   const vsdTj = Math.max(0.25, vsd25 + (p.vsdTc / 1000) * (tj - 25));
-  const pDead =
+  let pDead =
     timing.periodDeadExceeded
       ? NaN
       : vsdTj * timing.iDeadAvg * timing.deadDuty * timing.kDead;
+
+  // Positive constant load, identical synchronous switches. Integrate the gate
+  // ramps analytically, leaving the commanded PWM windows intact for safety checks.
+  if (cfg.topology === 'HALF_BRIDGE_SYNC' && !rl && timing.hasPwmEdges &&
+      pwmTimingStatus !== 'FAIL' && tOffBudgetNs <= tdeadNs + tDelayOnNs) {
+    const T = timing.periodNs;
+    const low = cfg.bridgeSide === 'LOW_SIDE';
+    const gap = tdeadNs + tDelayOnNs + tRiNs * (1 - gd.riseWeight)
+      - tDelayOffNs - tRvNs - tFiNs * gd.fallWeight;
+    const conductionNs = low ? (1 - dutyCmd) * T - gap
+      : dutyCmd * T - tdeadNs - tDelayOnNs - tRiNs - tFvNs / 2 + tDelayOffNs + tRvNs / 2;
+    const diodeNs = low ? 2 * Math.max(0, gap) : 0;
+    const dropV = low ? Math.min(vsdTj, iPerMosLoad * rdsOhm) : iPerMosLoad * rdsOhm;
+    timing.commutation = { conductionNs, diodeNs, dropV };
+    pCond = iPerMosLoad * dropV * conductionNs / T;
+    pDead = iPerMosLoad * vsdTj * diodeNs / T;
+    // While current transfers, the freewheel diode clamps the switch node below ground.
+    if (!low) {
+      pSwCurrent = (vbus + vsdTj) * iPerMosLoad * (gd.riseWeight*tRiNs + gd.fallWeight*tFiNs) / T;
+      pSw = pSwVoltage + pSwCurrent;
+    }
+  }
 
   // 5) 反向恢复损耗（区分参数缺失未计入 vs 已知为 0；SVPWM 按 36 点正弦半波换流事件积分）
   const missingAppliedParams: ('Qrr' | 'Qoss')[] = [];
@@ -1253,7 +1276,17 @@ function evaluateOperatingPoint(
   let pGateMos = 0;
   let gateMosFormula = '';
   let gateMosSubst = '';
-  if (cfg.driveMode === 'CC') {
+  if (cfg.driveMode !== 'CC' && timing.commutation) {
+    // Charge-weighted gate current for the same piecewise Q-V curve as gateProfile.
+    const { vgsEff: drive, vthEff: th, vplEff: pl, rTotOn, rTotOff } = gd;
+    const source = (qgs1Nc*(drive-th/2) + qgs2EffNc*(drive-(th+pl)/2)
+      + qgdEffNc*(drive-pl) + qOnOverNc*(drive-pl)*0.505) / rTotOn;
+    const sink = (qOverNc*(drive+pl)/2 + qgdEffNc*pl
+      + qgs2EffNc*(pl+th)/2 + qgs1Nc*th*0.50005) / rTotOff;
+    pGateMos = (source + sink) * gd.rgIntEff * 1e-9 * fswActiveHz;
+    gateMosFormula = 'P_gate_mos = Rg_int·f_sw·∮|Ig|·|dQ|，充电尾段截止于剩余压差 1%，放电尾段截止于 Vth 的 0.01%。';
+    gateMosSubst = `充电/放电积分=${f(source,3)}/${f(sink,3)} A·nC，Rg_int=${f(gd.rgIntEff,3)} Ω`;
+  } else if (cfg.driveMode === 'CC') {
     // ∫Ig² R dt = R∫|Ig| dQ. The VCP input energy needs its actual supply voltage.
     const sink = gd.sinkLimitA;
     const meanSink = (high: number, low: number) =>
@@ -1980,8 +2013,10 @@ export function solveSingleChannel(
       stepNo: '步骤 4',
       category: 'loss',
       title: 'PWM 稳态导通损耗 P_cond',
-      formula: 'P_cond = I_rms² × Rds(on)',
-      substitution: `P_cond = ${f(ev.timing.iRms, 3)}² × ${f(rdsOhm, 6)} Ω`,
+      formula: ev.timing.commutation ? 'P_cond = I_mos × V_on × t_eq / T，按实际换流时序积分，高边含米勒沿的导通压降分量，低边压降受 Vsd 限制。' : 'P_cond = I_rms² × Rds(on)',
+      substitution: ev.timing.commutation
+        ? `P_cond = ${f(iPerMosLoad,3)} A × ${f(ev.timing.commutation.dropV,5)} V × ${f(ev.timing.commutation.conductionNs,2)} / ${f(ev.timing.periodNs,2)} ns`
+        : `P_cond = ${f(ev.timing.iRms, 3)}² × ${f(rdsOhm, 6)} Ω`,
       resultText: `${f(ev.pCond, 4)} W`,
     },
     {
@@ -1990,7 +2025,9 @@ export function solveSingleChannel(
       title: isSingleResistive
         ? '开关损耗 P_sw 拆项（阻性负载：米勒电压沿 P_sw,V）与脉宽校验'
         : '开关损耗 P_sw 拆项（米勒电压沿 P_sw,V + 电流沿 P_sw,I）与脉宽校验',
-      formula: ev.rl
+      formula: ev.timing.commutation
+        ? '高边 P_sw,V = 0.5·Vbus·I·(t_fv+t_rv)·f，P_sw,I = (Vbus+Vsd)·I·(k_ri·t_ri+k_fi·t_fi)·f，低边同步续流不计硬开关。'
+        : ev.rl
         ? 'RL 硬开关 P_sw,V = 0.5·Vbus·(I谷·t_fv + I峰·t_rv)·f，P_sw,I = Vbus·(I谷·k_ri·t_ri + I峰·k_fi·t_fi)·f。同步低边不计硬开关。'
         : isSingleResistive
         ? 'P_sw,V = (1/6)·Vbus·I_sw·(t_fv+t_rv)·f_sw; P_sw,I = 0; 脉宽校核: td_on+t_fv ≤ T_on, td_off+t_rv ≤ T_off'
@@ -2013,8 +2050,12 @@ export function solveSingleChannel(
       stepNo: '步骤 6',
       category: 'loss',
       title: '死区体二极管续流损耗 P_dead',
-      formula: 'Vsd(Tj) = Vsd_25 + TC_vsd × (Tj - 25); P_dead = Vsd(Tj) × I_dead_avg × D_dead × k_dead',
-      substitution: `Vsd(${f(tj, 0)}°C) = ${f(ev.vsd25, 3)} + (${p.vsdTc}e-3)×(${f(tj - 25, 1)}) = ${f(ev.vsdTj, 3)} V; D_dead=${f(ev.timing.deadDuty * 100, 2)}% → P_dead = ${f(ev.vsdTj, 3)} × ${f(ev.timing.iDeadAvg, 3)} × ${f(ev.timing.deadDuty, 4)} × ${ev.timing.kDead}`,
+      formula: ev.timing.commutation
+        ? 'P_dead = Vsd × I × t_diode / T。低边 t_diode = 2 × [t_dead + td_on + (1−k_ri)t_ri − td_off − t_rv − k_fi·t_fi]，高边为 0。'
+        : 'Vsd(Tj) = Vsd_25 + TC_vsd × (Tj - 25); P_dead = Vsd(Tj) × I_dead_avg × D_dead × k_dead',
+      substitution: ev.timing.commutation
+        ? `Vsd=${f(ev.vsdTj,3)} V，I=${f(iPerMosLoad,3)} A，双沿设定死区=${f(ev.timing.deadTimeTotalNs,1)} ns，本管等效二极管续流=${f(ev.timing.commutation.diodeNs,2)} ns`
+        : `Vsd(${f(tj, 0)}°C) = ${f(ev.vsd25, 3)} + (${p.vsdTc}e-3)×(${f(tj - 25, 1)}) = ${f(ev.vsdTj, 3)} V; D_dead=${f(ev.timing.deadDuty * 100, 2)}% → P_dead = ${f(ev.vsdTj, 3)} × ${f(ev.timing.iDeadAvg, 3)} × ${f(ev.timing.deadDuty, 4)} × ${ev.timing.kDead}`,
       resultText: `${f(ev.pDead, 4)} W`,
     },
     {
@@ -2086,7 +2127,7 @@ export function solveSingleChannel(
     gd,
     iPerMosLoad,
     rl: ev.rl, rlShare: ev.rl ? imbalance/nPar : undefined,
-    chargeNc: { offCurrent: ev.rl ? ev.qOffNc : undefined, onOver: ev.rl ? ev.qOnOverNc : undefined, pre: ev.qgs1Nc, current: isSingleResistive ? ev.qgs2RawNc : ev.qgs2EffNc, miller: ev.qgdEffNc, over: ev.qOverNc, recovery: ev.qrrEffNc },
+    chargeNc: { oss: ev.qossEffNc, offCurrent: ev.rl ? ev.qOffNc : undefined, onOver: ev.rl ? ev.qOnOverNc : undefined, pre: ev.qgs1Nc, current: isSingleResistive ? ev.qgs2RawNc : ev.qgs2EffNc, miller: ev.qgdEffNc, over: ev.qOverNc, recovery: ev.qrrEffNc },
     tDelayOnNs: ev.tDelayOnNs,
     tDelayOffNs: ev.tDelayOffNs,
     tRiNs: ev.tRiNs,

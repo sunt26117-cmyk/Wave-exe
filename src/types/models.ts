@@ -395,6 +395,8 @@ export interface ViewState {
 export interface TabState {
   /** Preferred WCCA corner for deterministic thermal mapping. */
   mosSignalPrefix?: string;
+  mosSide?: 'HIGH_SIDE' | 'LOW_SIDE';
+  mosLossAudit?: string;
   id: string;
   fileName: string;
   fileFingerprint?: string;

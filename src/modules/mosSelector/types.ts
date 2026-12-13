@@ -279,7 +279,7 @@ export interface ChannelResult {
   rl?: RlCycle;
   rlShare?: number;
   /** 当前工况的分段电荷 (nC)，三相为等效值 */
-  chargeNc: { offCurrent?: number; onOver?: number; pre: number; current: number; miller: number; over: number; recovery: number };
+  chargeNc: { oss?: number; offCurrent?: number; onOver?: number; pre: number; current: number; miller: number; over: number; recovery: number };
   /** 四段开关时间与栅极延时 (ns) */
   tDelayOnNs: number;
   tDelayOffNs: number;

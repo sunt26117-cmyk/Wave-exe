@@ -16,7 +16,7 @@ export const defaultWaveOptions: WaveOptions = {
   channel: 'typ', model: 'L1', cycles: 5, angleDeg: 90, recovery: false,
 };
 
-function localConfig(model: MosfetDevice, cfg: OperatingConfig, { channel, angleDeg }: WaveOptions): OperatingConfig {
+function localConfig(cfg: OperatingConfig, { angleDeg }: WaveOptions, lowDuty?: number): OperatingConfig {
   const fixed = (d: number) => ({ ...cfg.dutyPct, min: d, typ: d, max: d, autoFromTol: false });
   if (cfg.topology === 'THREE_PHASE_SVPWM') {
     if (!(angleDeg >= 0 && angleDeg <= 180)) throw new Error('电角度须在正半周 0–180° 之间。');
@@ -26,19 +26,20 @@ function localConfig(model: MosfetDevice, cfg: OperatingConfig, { channel, angle
       dutyPct: fixed(cfg.dynoModulation ? localDutyPct(cfg.dynoModulation,angleDeg) : 50), iload: { ...i, min: scale*i.min, typ: scale*i.typ, max: scale*i.max } };
   }
   // LS corners reverse command duty. Pin the HS commutation reference to that exact point.
-  if (cfg.topology === 'HALF_BRIDGE_SYNC' && cfg.bridgeSide === 'LOW_SIDE') {
-    const result = evaluateDevice(model, cfg);
-    const low = result[channel];
-    if (!low || low.pwmTimingStatus === 'FAIL') throw new Error(result.error || low?.pwmTimingMessage || '低边工况无效。');
-    return { ...cfg, bridgeSide: 'HIGH_SIDE', dutyPct: fixed(low.dutyUsedPct) };
-  }
+  if (lowDuty !== undefined) return { ...cfg, bridgeSide: 'HIGH_SIDE', dutyPct: fixed(lowDuty) };
   return cfg;
 }
 
 /** Only this adapter knows the host MOS schema. No browser state or file format involved. */
 export function captureMos(device: MosfetDevice, cfg: OperatingConfig, options = defaultWaveOptions) {
-  const local = localConfig(device, cfg, options);
   const { channel, model } = options;
+  const lowSelected = cfg.topology === 'HALF_BRIDGE_SYNC' && cfg.bridgeSide === 'LOW_SIDE';
+  const original = lowSelected ? evaluateDevice(device, cfg) : undefined;
+  const low = original?.[channel];
+  if (lowSelected && (!low || original?.error || low.pwmTimingStatus === 'FAIL')) {
+    throw new Error(original?.error || low?.pwmTimingMessage || '低边工况无效。');
+  }
+  const local = localConfig(cfg, options, low?.dutyUsedPct);
   const result = evaluateDevice(device, local);
   const r = result[channel];
   if (!r || result.error) throw new Error(result.error || '缺少器件参数。');
@@ -85,7 +86,7 @@ export function captureMos(device: MosfetDevice, cfg: OperatingConfig, options =
   if (r.rl && r.hasPwmEdges) {
     warnings.push('RL 采用理想 PWM 窗口。波形沿内电流连续变化，WCCA 按谷值和峰值估算，纹波大或边沿慢时积分可能偏离。');
   }
-  return { input, capture, reference: r, warnings: [...warnings, ...capture.warnings] };
+  return { input, capture, highReference: r, reference: low ?? r, warnings: [...warnings, ...capture.warnings] };
 }
 
 export type MosCapture = ReturnType<typeof captureMos>;

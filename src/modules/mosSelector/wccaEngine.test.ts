@@ -1,4 +1,6 @@
 import test from 'node:test';
+import { createEmptyGlobalChannelMap } from '../thermalChannelMatcher';
+import { computeUnifiedThermalSnapshot } from '../unifiedThermalSnapshot';
 import assert from 'node:assert/strict';
 import {
   AUTOMOTIVE_PRESETS,
@@ -1023,3 +1025,28 @@ test('WCCA RL load evaluation, P-I sweep, and RL switching waveform push integra
 
 
 
+
+test('Brushed H bridge Push matches both WCCA heat totals while retaining signed port power', () => {
+  const device = DEFAULT_DEVICES[0];
+  const cfg = { ...DEFAULT_CONFIG, ...AUTOMOTIVE_PRESETS.find(p => p.name.includes('有刷'))!.config };
+  const high = evaluateDevice(device, { ...cfg, bridgeSide: 'HIGH_SIDE' }).typ!;
+  const low = evaluateDevice(device, { ...cfg, bridgeSide: 'LOW_SIDE' }).typ!;
+  const packet = buildWavePacket(device, { ...cfg, bridgeSide: 'LOW_SIDE' },
+    { ...defaultWaveOptions, cycles: 2, overlay: false, recovery: true });
+  const { tab } = convertWavePacketToScopeTab(packet);
+  assert.equal(packet.runs[0].reference.pPwmTotal, low.pPwmTotal);
+  const snap = computeUnifiedThermalSnapshot({
+    channels: Object.values(tab.channels),
+    globalMap: {
+      ...createEmptyGlobalChannelMap('half_bridge'),
+      vhgs: 'mos_vgs_hs', vhds: 'mos_vds_hs', ihds: 'mos_id_hs',
+      vlgs: 'mos_vgs_ls', vlds: 'mos_vds_ls', ilds: 'mos_id_ls',
+    },
+  });
+  assert.ok(snap.valid);
+  const { highW, lowW } = packet.runs[0].capture.audit;
+  assert.ok(Math.abs(snap.highSide!.loss.pTotalW - highW) < 1e-5);
+  assert.ok(Math.abs(snap.lowSide!.loss.pTotalW - lowW!) < 1e-5);
+  assert.ok(Math.abs(snap.highSide!.loss.pModelPlossTotalW! - high.pPwmTotal) < 1e-5);
+  assert.ok(Math.abs(snap.lowSide!.loss.pModelPlossTotalW! - low.pPwmTotal) < 1e-5);
+});

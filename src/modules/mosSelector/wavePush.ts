@@ -1,3 +1,5 @@
+import { bridgeLossAudit } from './bridgeLossAudit';
+import { evaluateDevice } from './wccaEngine';
 import {captureSix} from './sixSwitch';
 import type { BridgeSide, ChannelResult, EvalChannel, MosfetDevice, OperatingConfig, TopologyType } from './types';
 import { captureMos, type WaveOptions } from './mosWaveform';
@@ -19,6 +21,7 @@ export interface WavePacketRun {
   capture: Capture;
   reference: ChannelResult;
   referenceOverlapW: number;
+  lossAudit?: string;
   warnings: string[];
 }
 
@@ -48,7 +51,18 @@ export function buildWavePacket(
       phase:options.phase??cfg.dynoModulation?.phaseOffsetDeg??0,electricalHz:options.electricalHz??0,
     });
     const res = captureMos(device, cfg, { ...options, channel: ch });
+    let lossAudit: string | undefined;
+    if (cfg.topology === 'HALF_BRIDGE_SYNC') {
+      // Compare both switches at this physical command, even at reversed LS corners.
+      const high = res.highReference;
+      const d = high.dutyUsedPct;
+      const low = cfg.bridgeSide === 'LOW_SIDE' ? res.reference : evaluateDevice(device, {
+        ...cfg, bridgeSide: 'LOW_SIDE', dutyPct: { ...cfg.dutyPct, min: d, typ: d, max: d, autoFromTol: false },
+      })[ch];
+      if (low) lossAudit = bridgeLossAudit(res.capture, high, low, ch, options.model);
+    }
     return {
+      lossAudit,
       channel: ch,
       capture: res.capture,
       reference: res.reference,

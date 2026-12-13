@@ -29,14 +29,17 @@ export function WavePushPanel({
   onPushWavePacket,
 }: WavePushPanelProps) {
   const [options, setOptions] = useState<PushOptions>({ ...defaultWaveOptions, overlay: false });
+  const [recoveryOverride, setRecoveryOverride] = useState<boolean>();
+  const recovery = recoveryOverride ?? (cfg.topology === 'HALF_BRIDGE_SYNC' || options.recovery);
   const [status, setStatus] = useState<{
     key: string;
     message: string;
     notes?: string[];
+    audit?: string;
     error?: boolean;
   }>();
 
-  const key = JSON.stringify([device, cfg, options]);
+  const key = JSON.stringify([device, cfg, options, recovery]);
   const update = (patch: Partial<PushOptions>) => setOptions((prev) => ({ ...prev, ...patch }));
   const three = cfg.topology === 'THREE_PHASE_SVPWM';
   const dc = cfg.topology === 'STATIC_SWITCH';
@@ -53,7 +56,7 @@ export function WavePushPanel({
         six:three && options.six,
         rateHz:three && options.six?undefined:options.rateHz,
         cycles: dc ? 1 : options.cycles,
-        recovery: canRecover && options.recovery,
+        recovery: canRecover && recovery,
       });
       const notes = [...new Set(packet.runs.flatMap((r) => r.warnings))];
       const count = packet.runs.reduce((n, r) => n + r.capture.traces.length, 0);
@@ -63,8 +66,8 @@ export function WavePushPanel({
         packet.side === 'LOW_SIDE' ? '低边' : dc || (!three && !packet.side) ? '本管' : '高边';
       const watts = packet.side === 'LOW_SIDE' && lowW !== null ? lowW : highW;
       const detail = packet.options.six ? '三相交叠积分 '+overlapW.toFixed(4)+' W · 每位置单管' : `${selected.channel.toUpperCase()} · ${side}端口 ${watts.toFixed(4)} W · ${
-        lowW === null ? '本管' : '高边'
-      }交叠积分 ${overlapW.toFixed(4)} W · 同工况参考 ${selected.referenceOverlapW.toFixed(4)} W`;
+        side
+      }交叠积分 ${(packet.side === 'LOW_SIDE' ? 0 : overlapW).toFixed(4)} W · 同工况参考 ${selected.referenceOverlapW.toFixed(4)} W`;
 
       const eventAccepted = dispatchWavePacket(window, packet);
       const scopeAccepted = onPushWavePacket ? onPushWavePacket(packet) : false;
@@ -75,6 +78,7 @@ export function WavePushPanel({
         message: `${
           accepted ? '已推送至示波器主页' : '本地已生成'
         } ${count} 条波形。${detail}`,
+        audit: selected.lossAudit,
         notes,
       });
     } catch (e) {
@@ -180,8 +184,8 @@ export function WavePushPanel({
           <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
             <input
               type="checkbox"
-              checked={options.recovery}
-              onChange={(e) => update({ recovery: e.target.checked })}
+              checked={recovery}
+              onChange={(e) => setRecoveryOverride(e.target.checked)}
               className="rounded border-line-strong accent-[var(--accent)]"
             />
             <span>反向恢复估算</span>
@@ -233,6 +237,7 @@ export function WavePushPanel({
           }
         >
           <p className="font-medium">{status.message}</p>
+          {status.audit && <pre className="overflow-x-auto text-[11px]">{status.audit}</pre>}
           {status.notes?.map((note) => (
             <p className="text-amber-500 text-[11.5px]" key={note}>
               ▲ {note}

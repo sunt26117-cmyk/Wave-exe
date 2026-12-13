@@ -604,7 +604,18 @@ export function computeUnifiedThermalSnapshot(
       return null;
     }
     try {
-      const sidePlossCh = globalMap.topology !== 'half_bridge' ? pLossDirectCh : null;
+      // The pushed bridge has one independent heat waveform per switch. Bind
+      // only a complete same-corner triplet. Never change raw port integration.
+      const suffix = side === 'high' ? 'hs' : 'ls';
+      const prefix = /^(mos_(?:(?:min|typ|max)_)?)/.exec(vdsCh.id)?.[1];
+      const modelChannel = prefix && vgsCh.id === prefix+'vgs_'+suffix &&
+        vdsCh.id === prefix+'vds_'+suffix && idsCh.id === prefix+'id_'+suffix
+        ? getCh(prefix+'p_heat_'+suffix) : null;
+      const pushed = modelChannel && [vgsCh, vdsCh, idsCh, modelChannel].every(ch =>
+        ch.metadata?.dataProvenance === 'simulated_switching' &&
+        ch.metadata.sourceModel?.startsWith('mos_wcca_') && ch.metadata.sourceModel === vdsCh.metadata?.sourceModel);
+      const sidePlossCh = globalMap.topology !== 'half_bridge' && pLossDirectCh
+        ? pLossDirectCh : pushed ? modelChannel : null;
       const loss = analyzeMosWaveformLoss(vgsCh, vdsCh, idsCh, {
         idsDeskewNs,
         vBusOverrideV,

@@ -3157,7 +3157,7 @@
                   <div class="thermal-kpi-sticky">
                     <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-[11px] tabular-nums">
                       <div class="bg-well border border-line p-2 rounded-sm">
-                        <div class="text-[9px] text-fg-muted">实测总均功 (HS / LS / 合计)</div>
+                        <div class="text-[9px] text-fg-muted">单桥臂均功 (HS + LS)</div>
                         <div id="slKpiTotalW" class="text-cyan-200 font-semibold text-sm mt-0.5">--</div>
                         <div id="slKpiBasisSub" class="text-[9px] text-fg-muted truncate mt-0.5">待计算</div>
                       </div>
@@ -3223,6 +3223,7 @@
                     </div>
                   </div>
 
+                  <pre id="thermMosAudit" hidden class="overflow-x-auto rounded-sm border border-line bg-well p-2.5 font-mono text-[11px] text-fg"></pre>
                   <!-- Migrated Switching Event Integration Window Inspector (Paired Pulse ON+OFF Dual-Window with P(t)) -->
                   <section id="thermLossEventInspectorCard" class="bg-well border border-line rounded-sm p-2.5 space-y-2">
                     <div class="flex flex-wrap items-center justify-between gap-2 pb-1.5 border-b border-line">

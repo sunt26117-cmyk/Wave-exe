@@ -215,7 +215,7 @@ export function simulate(input: WaveInput, cycles = 5, rateHz?: number) {
       Id_HS: id, Id_LS: idLow, Vds_HS: vds, Vds_LS: busV - vds,
       Vsw: busV - vds, I_load: input.rl ? windingA : load, I_branch: branchA, I_rr: irr,
       P_HS: id * vds, P_LS: idLow * (busV - vds),
-      P_overlap: busV * branchA * iFraction * vFraction,
+      P_overlap: (busV + (bridge && !input.rl ? clamp : 0)) * branchA * iFraction * vFraction,
       DeadTime: Number(!high && !low),
     };
     for (const key of signals) data[key]![j] = sample[key];

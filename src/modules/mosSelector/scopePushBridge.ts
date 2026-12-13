@@ -71,8 +71,7 @@ function isDefaultVisibleSignal(
       sigName === 'Vgs_LS' ||
       sigName === 'Vds_LS' ||
       sigName === 'Id_LS' ||
-      sigName === 'P_LS' ||
-      sigName === 'P_overlap'
+      sigName === 'P_LS'
     ) {
       return true;
     }
@@ -219,7 +218,9 @@ export function convertWavePacketToScopeTab(packet: WavePacket): MosWccaPushBuil
           : trace.name === 'P_LS'
             ? 'Id_LS(t) * Vds_LS(t)'
             : trace.name === 'P_overlap'
-              ? 'Vbus * I_branch(t) * f_I(t) * f_V(t)'
+              ? packet.topology === 'HALF_BRIDGE_SYNC' && !run.reference.rl
+                ? '(Vbus + Vclamp) * I_branch(t) * f_I(t) * f_V(t)'
+                : 'Vbus * I_branch(t) * f_I(t) * f_V(t)'
               : undefined;
 
       if (!clocks.has(trace.t)) clocks.set(trace.t,{
@@ -301,6 +302,8 @@ export function convertWavePacketToScopeTab(packet: WavePacket): MosWccaPushBuil
   const tab: TabState = {
     id: `mos_wcca_${Date.now()}_${Math.floor(Math.random() * 10000)}`,
     fileName,
+    mosSide: packet.side,
+    mosLossAudit: packet.runs.map(run => run.lossAudit).filter(Boolean).join('\n\n') || undefined,
     mosSignalPrefix: isOverlay ? 'mos_'+primaryRun.channel+'_' : 'mos_',
     channels,
     drawOrder,
@@ -356,7 +359,7 @@ export function convertWavePacketToScopeTab(packet: WavePacket): MosWccaPushBuil
       vbusV: primaryRun.reference.vbus,
       iPeakA,
       pAvgEstW,
-      overlapW: primaryRun.capture.audit.overlapW,
+      overlapW: packet.side === 'LOW_SIDE' ? 0 : primaryRun.capture.audit.overlapW,
       referenceOverlapW: primaryRun.referenceOverlapW,
     },
   };
@@ -386,7 +389,7 @@ export function buildMosWccaSwitchingTab(
     cycles: dc ? 1 : Math.max(1, Math.min(20, Math.round(options.cycles ?? defaultWaveOptions.cycles))),
     rateHz: options.rateHz,
     angleDeg: options.angleDeg ?? defaultWaveOptions.angleDeg,
-    recovery: options.recovery ?? defaultWaveOptions.recovery,
+    recovery: options.recovery ?? (cfg.topology === 'HALF_BRIDGE_SYNC' || defaultWaveOptions.recovery),
     overlay: options.overlay ?? false,
   };
 
