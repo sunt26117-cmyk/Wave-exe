@@ -851,7 +851,15 @@ test('Half-bridge 10mA / 10us: preset dead-time uses autoFromTol, hard shoot-thr
   );
   assert.equal(rIauc.st.timingStatus, 'PASS');
   assert.ok(Number.isFinite(rIauc.max.parts.pSw));
-  assert.ok(Math.abs(rIauc.typ.parts.pSw - 11.032) < 0.05);
+  // At 10 mA both current ramps are linear. During transfer the LS diode
+  // clamps the switch node to -0.85 V. Only the current edges see 14.35 V.
+  const voltageW = 0.5 * 13.5 * 25 * (2 * 1150.217e-9) * 20e3;
+  const currentW = 0.5 * (13.5 + 0.85) * 25 * (2 * 484.123e-9) * 20e3;
+  assert.ok(Math.abs(rIauc.typ.parts.pSwVoltage - voltageW) < 1e-5);
+  assert.ok(Math.abs(rIauc.typ.parts.pSwCurrent - currentW) < 1e-5);
+  const { audit } = captureMos(DEFAULT_DEVICES[0], cfgExact, defaultWaveOptions).capture;
+  assert.ok(Math.abs(audit.overlapW - voltageW - currentW) < 1e-5);
+  assert.ok(Math.abs(rIauc.typ.parts.pSw - audit.overlapW) < 1e-5);
 
   // IAUC100N04S6N022: clean PASS with finite P_sw
   const rFast = evaluateDevice(DEFAULT_DEVICES[2], cfgExact);
